@@ -125,3 +125,49 @@ int onenand_read_page(uint32_t block, uint32_t page, uint8_t *data, uint32_t len
     }
     return rc;
 }
+
+int onenand_read_otp_page(uint32_t page, void *dst) {
+    if (page >= ONENAND_OTP_PAGES || dst == 0) {
+        return -1;
+    }
+
+    onenand_write16(ONENAND_REG_START_ADDR1, 0x0000U);
+    onenand_write16(ONENAND_REG_START_ADDR2, 0x0000U);
+    onenand_write16(ONENAND_REG_INT_STATUS, 0x0000U);
+    onenand_write16(ONENAND_REG_COMMAND, ONENAND_CMD_OTP_ACCESS);
+
+    int rc = 0;
+    if (onenand_wait_ready(ONENAND_REG_INT_STATUS, ONENAND_INT_MASTER, 100000U) != 0) {
+        rc = -2;
+    }
+
+    if (rc == 0) {
+        onenand_write16(ONENAND_REG_START_ADDR2, (uint16_t)((page & 0x3FU) << 2));
+        onenand_write16(ONENAND_REG_START_ADDR8, (uint16_t)((page & 0x3FU) << 2));
+        onenand_write16(ONENAND_REG_START_BUFFER, 0x0800U);
+        onenand_write16(ONENAND_REG_INT_STATUS, 0x0000U);
+        onenand_write16(ONENAND_REG_COMMAND, ONENAND_CMD_READ_PAGE);
+
+        if (onenand_wait_ready(ONENAND_REG_INT_STATUS, ONENAND_INT_READ, 300000U) != 0) {
+            rc = -3;
+        }
+    }
+
+    uint16_t ctrl_stat = onenand_read16(ONENAND_REG_CTRL_STATUS);
+    volatile uint16_t *src16 = (volatile uint16_t *)ONENAND_DATA_BUFFER_RAM0;
+    uint8_t *out = (uint8_t *)dst;
+    for (uint32_t i = 0; i < (ONENAND_PAGE_SIZE / 2U); i++) {
+        uint16_t v = src16[i];
+        out[i * 2U]      = (uint8_t)(v & 0xFFU);
+        out[i * 2U + 1U] = (uint8_t)((v >> 8) & 0xFFU);
+    }
+
+    if (rc == 0 && (ctrl_stat & ONENAND_STAT_ERROR_MASK)) {
+        rc = -4;
+    }
+
+    onenand_write16(ONENAND_REG_INT_STATUS, 0x0000U);
+    onenand_write16(ONENAND_REG_COMMAND, ONENAND_CMD_RESET);
+    (void)onenand_wait_ready(ONENAND_REG_INT_STATUS, ONENAND_INT_RESET, 100000U);
+    return rc;
+}

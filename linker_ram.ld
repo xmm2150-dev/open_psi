@@ -8,23 +8,7 @@ SECTIONS
         KEEP(*(.text.boot))
     }
 
-    . = 0x00081D54;
-    .psi_abi_1d54 : {
-        KEEP(*(.psi_abi_1d54))
-    }
-
-    . = 0x000831E8;
-    .psi_abi_31e8 : {
-        KEEP(*(.psi_abi_31e8))
-    }
-
-    . = 0x00083234;
-    .psi_abi_3234 : {
-        KEEP(*(.psi_abi_3234))
-    }
-
-    . = 0x00083280;
-    .text : {
+    .text : ALIGN(4) {
         *(.text*)
     }
 

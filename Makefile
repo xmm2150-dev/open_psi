@@ -15,17 +15,19 @@ else
 ARCH_FLAGS := -mcpu=arm1176jzf-s -march=armv6zk
 endif
 CPUFLAGS  := $(ARCH_FLAGS) -marm -mfloat-abi=soft
-CFLAGS    := $(CPUFLAGS) -O2 -Wall -Wextra -ffreestanding -fno-builtin -nostdlib -fno-stack-protector -Isrc
+CFLAGS    := $(CPUFLAGS) -O2 -Wall -Wextra -ffreestanding -fno-builtin -nostdlib -fno-stack-protector -ffunction-sections -fdata-sections -Isrc
 ASFLAGS   := $(CPUFLAGS)
-LDFLAGS_FLASH := -T linker.ld -nostdlib
-LDFLAGS_RAM   := -T linker_ram.ld -nostdlib
+LDFLAGS_FLASH := -T linker.ld -nostdlib --gc-sections
+LDFLAGS_RAM   := -T linker_ram.ld -nostdlib --gc-sections
 
 BUILD_DIR := build
 
 FLASH_OBJS := $(BUILD_DIR)/start.o $(BUILD_DIR)/board.o $(BUILD_DIR)/main.o $(BUILD_DIR)/onenand_read.o
-RAM_OBJS   := $(BUILD_DIR)/start_ram.o $(BUILD_DIR)/board_ram.o $(BUILD_DIR)/main_ram.o $(BUILD_DIR)/usb.o
+RAM_OBJS   := $(BUILD_DIR)/start_ram.o $(BUILD_DIR)/board_ram.o $(BUILD_DIR)/main_ram.o $(BUILD_DIR)/usb.o \
+              $(BUILD_DIR)/ofls.o $(BUILD_DIR)/dump.o $(BUILD_DIR)/onenand_read.o $(BUILD_DIR)/onenand_write.o \
+              $(BUILD_DIR)/crc32.o $(BUILD_DIR)/saferead.o
 
-all: $(BUILD_DIR)/open_psi.bin $(BUILD_DIR)/open_psi_packed.bin $(BUILD_DIR)/onenand_write.o
+all: $(BUILD_DIR)/open_psi.bin $(BUILD_DIR)/open_psi_packed.bin $(BUILD_DIR)/open_psi_ram.bin
 
 ram: $(BUILD_DIR)/open_psi_ram.bin
 

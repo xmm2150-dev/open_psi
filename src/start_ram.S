@@ -19,7 +19,7 @@ reset_handler:
     msr     cpsr_c, #0xDB           /* UND */
     ldr     sp, =0x0008E388
     msr     cpsr_c, #0xD3           /* SVC32, mask IRQ+FIQ */
-    ldr     sp, =0x0008E288
+    ldr     sp, =0x0009FFF0
     bic     sp, sp, #7
 
     /* Zero .bss */
@@ -37,15 +37,3 @@ reset_handler:
 
 .L_halt:
     b       .L_halt
-
-    /* Stage-2 compatibility ABI: **(volatile uint32_t ***)0x00081D54 -> g_psi_desc */
-    .section .psi_abi_1d54, "a"
-    .word   g_psi_desc_ptr
-
-    /* Stage-2 compatibility ABI: 0x000831E8 = psi_usb_recv */
-    .section .psi_abi_31e8, "ax"
-    ldr     pc, =psi_abi_recv
-
-    /* Stage-2 compatibility ABI: 0x00083234 = psi_usb_send */
-    .section .psi_abi_3234, "ax"
-    ldr     pc, =psi_abi_send

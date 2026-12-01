@@ -15,6 +15,7 @@
 #define ONENAND_PAGES_PER_BLOCK         64U
 #define ONENAND_BLOCK_SIZE              (ONENAND_PAGE_SIZE * ONENAND_PAGES_PER_BLOCK) /* 128 KB */
 #define ONENAND_TOTAL_BLOCKS            1024U /* 128 MB */
+#define ONENAND_OTP_PAGES               64U
 
 /* NVRAM and Metadata Protection Boundaries (AGENTS.md Section 2) */
 #define ONENAND_PROTECTED_BLOCK_START   978U
@@ -61,6 +62,7 @@
 #define ONENAND_CMD_UNLOCK_ALL          0x0027U
 #define ONENAND_CMD_LOCK                0x002AU
 #define ONENAND_CMD_LOCK_TIGHT          0x002CU
+#define ONENAND_CMD_OTP_ACCESS          0x0065U
 #define ONENAND_CMD_ERASE               0x0094U
 #define ONENAND_CMD_RESET               0x00F0U
 
@@ -105,6 +107,7 @@ int  onenand_write_page_raw(uint32_t block, uint32_t page, const uint8_t *data, 
 int  onenand_read_page_raw(uint32_t block, uint32_t page, uint8_t *data, uint8_t *spare);
 int  onenand_write_page(uint32_t block, uint32_t page, const uint8_t *data, uint32_t len);
 int  onenand_read_page(uint32_t block, uint32_t page, uint8_t *data, uint32_t len);
+int  onenand_read_otp_page(uint32_t page, void *dst);
 int  onenand_self_test(uint32_t test_block);
 int  onenand_test_ecc(uint32_t test_block, uint8_t *spare_out);
 
