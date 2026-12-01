@@ -6,6 +6,7 @@
 #include "onenand.h"
 #include "usb.h"
 #include "crc32.h"
+#include "board.h"
 
 #define PROTOCOL_VERSION    AGENT_PROTOCOL_VERSION
 
@@ -23,6 +24,8 @@
 #define CMD_PAGES_WRITE_RAW 0x0BU
 #define CMD_PAGES_READ      0x0CU
 #define CMD_PAGES_READ_RAW  0x0DU
+#define CMD_RAM_WRITE       0x0EU
+#define CMD_RAM_EXEC        0x0FU
 
 /* Scratch buffer for batched page transfers: above code, SP (0x60020000)
  * and CPUID stash (0x60070000). 64 raw pages + 64 B status/CRC trailer. */
@@ -478,6 +481,49 @@ void ofls_handle(const uint32_t *raw) {
             case CMD_PAGES_READ_RAW: {
                 handle_pages_read(cmd.addr, cmd.length, 1, &resp);
                 break;
+            }
+
+            case CMD_RAM_WRITE: {
+                uint32_t target = cmd.addr;
+                uint32_t len    = cmd.length;
+                if (len == 0U || len > (16U * 1024U * 1024U) ||
+                    (target & 3U) != 0U ||
+                    target < 0x60000000U || target >= 0x64000000U ||
+                    len > (0x64000000U - target)) {
+                    resp.status = 1U;
+                    usb_send(&resp, sizeof(resp));
+                    break;
+                }
+                if (usb_recv((void *)target, len) != 0) {
+                    resp.status = 3U;
+                    usb_send(&resp, sizeof(resp));
+                    break;
+                }
+                resp.status     = 0U;
+                resp.bytes_done = len;
+                resp.crc32      = crc32((const void *)target, len);
+                usb_send(&resp, sizeof(resp));
+                break;
+            }
+
+            case CMD_RAM_EXEC: {
+                uint32_t entry = cmd.addr;
+                if (!((entry >= 0x60000000U && entry < 0x64000000U) ||
+                      (entry >= 0x00080000U && entry < 0x000C0000U))) {
+                    resp.status = 1U;
+                    usb_send(&resp, sizeof(resp));
+                    break;
+                }
+                resp.status     = 0U;
+                resp.bytes_done = entry;
+                resp.crc32      = 0U;
+                usb_send(&resp, sizeof(resp));
+                for (volatile uint32_t d = 0U; d < 100000U; d++) {}
+                DWC2_DCTL |= 2U;
+                board_prepare_stage2_jump();
+                void (*entry_fn)(void) = (void (*)(void))entry;
+                entry_fn();
+                for (;;) {}
             }
 
             case CMD_RESET: {

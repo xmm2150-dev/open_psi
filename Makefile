@@ -22,7 +22,7 @@ LDFLAGS_RAM   := -T linker_ram.ld -nostdlib --gc-sections
 
 BUILD_DIR := build
 
-FLASH_OBJS := $(BUILD_DIR)/start.o $(BUILD_DIR)/board.o $(BUILD_DIR)/main.o $(BUILD_DIR)/onenand_read.o
+FLASH_OBJS := $(BUILD_DIR)/start.o $(BUILD_DIR)/board.o $(BUILD_DIR)/main.o $(BUILD_DIR)/onenand_read.o $(BUILD_DIR)/crc32.o
 RAM_OBJS   := $(BUILD_DIR)/start_ram.o $(BUILD_DIR)/board_ram.o $(BUILD_DIR)/main_ram.o $(BUILD_DIR)/usb.o \
               $(BUILD_DIR)/ofls.o $(BUILD_DIR)/dump.o $(BUILD_DIR)/onenand_read.o $(BUILD_DIR)/onenand_write.o \
               $(BUILD_DIR)/crc32.o $(BUILD_DIR)/saferead.o
