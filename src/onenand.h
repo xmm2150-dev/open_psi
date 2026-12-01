@@ -89,7 +89,13 @@ extern uint16_t g_onenand_last_ctrl_stat;
 extern uint16_t g_onenand_last_int_stat;
 extern uint16_t g_onenand_last_wp_stat;
 
-/* Function Prototypes */
+/* Low-level halfword register accessors (defined in onenand_read.c).
+ * Split out so the read-only half and the write half share one copy. */
+uint16_t onenand_read16(uint32_t addr);
+void     onenand_write16(uint32_t addr, uint16_t val);
+int      onenand_wait_ready(uint32_t reg, uint16_t expected_flag, uint32_t timeout_loops);
+
+/* Function Prototypes (read path: onenand_read.c; write path: onenand_write.c) */
 int  onenand_init(void);
 void onenand_read_ids(uint16_t *mfr_id, uint16_t *dev_id);
 int  onenand_unlock_all(void);

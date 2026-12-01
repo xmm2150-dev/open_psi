@@ -509,7 +509,7 @@ int usb_send(const void *buf, uint32_t len) {
     }
 
     const uint8_t *p = (const uint8_t *)buf;
-    int direct = (len > USB_SRAM_DMA_MAX) && is_dma_direct_buf(buf, len);
+    int direct = is_dma_direct_buf(buf, len);
     uint32_t max_chunk = direct ? USB_DMA_CHUNK_MAX : USB_SRAM_DMA_MAX;
     uint32_t offset = 0U;
 
@@ -533,7 +533,7 @@ int usb_recv(void *buf, uint32_t len) {
     if (!buf || len == 0U) return -1;
 
     uint8_t *p = (uint8_t *)buf;
-    int direct = (len > USB_SRAM_DMA_MAX) && is_dma_direct_buf(buf, len);
+    int direct = is_dma_direct_buf(buf, len);
     uint32_t max_chunk = direct ? USB_DMA_CHUNK_MAX : USB_SRAM_DMA_MAX;
     uint32_t offset = 0U;
 

@@ -22,10 +22,10 @@ LDFLAGS_RAM   := -T linker_ram.ld -nostdlib
 
 BUILD_DIR := build
 
-FLASH_OBJS := $(BUILD_DIR)/start.o $(BUILD_DIR)/board.o $(BUILD_DIR)/main.o $(BUILD_DIR)/onenand.o
+FLASH_OBJS := $(BUILD_DIR)/start.o $(BUILD_DIR)/board.o $(BUILD_DIR)/main.o $(BUILD_DIR)/onenand_read.o
 RAM_OBJS   := $(BUILD_DIR)/start_ram.o $(BUILD_DIR)/board_ram.o $(BUILD_DIR)/main_ram.o $(BUILD_DIR)/usb.o
 
-all: $(BUILD_DIR)/open_psi.bin $(BUILD_DIR)/open_psi_packed.bin
+all: $(BUILD_DIR)/open_psi.bin $(BUILD_DIR)/open_psi_packed.bin $(BUILD_DIR)/onenand_write.o
 
 ram: $(BUILD_DIR)/open_psi_ram.bin
 

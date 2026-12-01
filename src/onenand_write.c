@@ -1,37 +1,14 @@
-/* onenand.c - Samsung KFM1G16Q2C OneNAND Flash Driver for PMB8815
+/* onenand_write.c - Samsung KFM1G16Q2C OneNAND control/write path for PMB8815
+ *
+ * Init, unlock, erase, program and the destructive self-tests. This file is
+ * NOT linked into psi_flash (Block 0 image), so the flash-resident Stage-1
+ * carries no code path that could modify the NAND. It is linked into the
+ * RAM-resident agent (psi_ram) and the Stage-2 agents.
+ *
  * Strictly uses 16-bit halfword access (ldrh/strh) for all registers and DataRAM.
  * Ported from open_flasher (dwdtoolsrc/flasher/src/onenand.c)
- * OneNAND_BASE = 0x40000000 (VERIFIED from psi_flash.bin disassembly)
  */
 #include "onenand.h"
-
-/* Hardware Diagnostic Globals */
-uint16_t g_onenand_last_ctrl_stat = 0;
-uint16_t g_onenand_last_int_stat  = 0;
-uint16_t g_onenand_last_wp_stat   = 0;
-
-static inline uint16_t onenand_read16(uint32_t addr) {
-    return *(volatile uint16_t *)addr;
-}
-
-static inline void onenand_write16(uint32_t addr, uint16_t val) {
-    *(volatile uint16_t *)addr = val;
-}
-
-static int onenand_wait_ready(uint32_t reg, uint16_t expected_flag, uint32_t timeout_loops) {
-    while (timeout_loops--) {
-        uint16_t status = onenand_read16(reg);
-        if (status & expected_flag) {
-            return 0;
-        }
-    }
-    return -1; /* Timeout */
-}
-
-void onenand_read_ids(uint16_t *mfr_id, uint16_t *dev_id) {
-    if (mfr_id) *mfr_id = onenand_read16(ONENAND_REG_MANUF_ID);
-    if (dev_id) *dev_id = onenand_read16(ONENAND_REG_DEV_ID);
-}
 
 int onenand_unlock_all(void) {
     /* 1. Set START_BLOCK_ADDRESS (0x1E498) to 0 */
@@ -258,72 +235,6 @@ int onenand_write_page_raw(uint32_t block, uint32_t page, const uint8_t *data, c
     return 0;
 }
 
-int onenand_read_page_raw(uint32_t block, uint32_t page, uint8_t *data, uint8_t *spare) {
-    if (block >= ONENAND_TOTAL_BLOCKS || page >= ONENAND_PAGES_PER_BLOCK) {
-        return -1;
-    }
-
-    /* 1. Strictly write 0x0000 into START_ADDR2 (0x1E202) first (Die 0 / Single Die) */
-    onenand_write16(ONENAND_REG_START_ADDR2, 0x0000);
-
-    /* 2. Set Block Address (FBA) into START_ADDR1 (0x1E200) */
-    onenand_write16(ONENAND_REG_START_ADDR1, (uint16_t)(block & 0x3FF));
-
-    /* 3. Set Page Address (FPA: page << 2) strictly in START_ADDR8 (0x1E20E) */
-    onenand_write16(ONENAND_REG_START_ADDR8, (uint16_t)((page & 0x3F) << 2));
-
-    /* 4. Select BufferRAM 0 (0x0800 = DataRAM 0, all 4 sectors + spare) */
-    onenand_write16(ONENAND_REG_START_BUFFER, 0x0800);
-
-    /* 5. Ensure hardware ECC engine is enabled for reading */
-    uint16_t cfg = onenand_read16(ONENAND_REG_SYS_CFG1);
-    cfg &= ONENAND_SYS_CFG1_ECC_MASK;
-    onenand_write16(ONENAND_REG_SYS_CFG1, cfg);
-
-    /* 6. Clear Interrupt status */
-    onenand_write16(ONENAND_REG_INT_STATUS, 0x0000);
-
-    /* 7. Issue Load Page Command (0x0000) */
-    onenand_write16(ONENAND_REG_COMMAND, ONENAND_CMD_READ_PAGE);
-
-    /* 8. Wait for Load Completion (INT_MASTER 0x8000) */
-    if (onenand_wait_ready(ONENAND_REG_INT_STATUS, ONENAND_INT_MASTER, 500000) != 0) {
-        g_onenand_last_ctrl_stat = onenand_read16(ONENAND_REG_CTRL_STATUS);
-        g_onenand_last_int_stat  = onenand_read16(ONENAND_REG_INT_STATUS);
-        return -2;
-    }
-
-    g_onenand_last_ctrl_stat = onenand_read16(ONENAND_REG_CTRL_STATUS);
-    g_onenand_last_int_stat  = onenand_read16(ONENAND_REG_INT_STATUS);
-
-    /* 8. Read Data from DataRAM 0 (0x40000400) strictly via 16-bit halfword loads */
-    if (data != 0) {
-        volatile uint16_t *data_ram = (volatile uint16_t *)ONENAND_DATA_BUFFER_RAM0;
-        for (uint32_t i = 0; i < (ONENAND_PAGE_SIZE / 2); i++) {
-            uint16_t val = data_ram[i];
-            data[i * 2]     = (uint8_t)(val & 0xFF);
-            data[i * 2 + 1] = (uint8_t)((val >> 8) & 0xFF);
-        }
-    }
-
-    /* 9. Read Spare from SpareRAM 0 (0x40010020) strictly via 16-bit halfword loads */
-    if (spare != 0) {
-        volatile uint16_t *spare_ram = (volatile uint16_t *)ONENAND_SPARE_BUFFER_RAM0;
-        for (uint32_t i = 0; i < (ONENAND_SPARE_SIZE / 2); i++) {
-            uint16_t val = spare_ram[i];
-            spare[i * 2]     = (uint8_t)(val & 0xFF);
-            spare[i * 2 + 1] = (uint8_t)((val >> 8) & 0xFF);
-        }
-    }
-
-    /* 10. Check Controller Status for uncorrectable ECC error (bit 10) */
-    if (g_onenand_last_ctrl_stat & ONENAND_STAT_ERROR_MASK) {
-        return -4; /* Uncorrectable ECC error (data still returned) */
-    }
-
-    return 0;
-}
-
 int onenand_write_page(uint32_t block, uint32_t page, const uint8_t *data, uint32_t len) {
     if (ONENAND_IS_PROTECTED_BLOCK(block)) {
         return -ERR_NVRAM_PROTECTED;
@@ -347,25 +258,6 @@ int onenand_write_page(uint32_t block, uint32_t page, const uint8_t *data, uint3
     }
 
     return onenand_write_page_raw(block, page, buf, 0);
-}
-
-int onenand_read_page(uint32_t block, uint32_t page, uint8_t *data, uint32_t len) {
-    if (block >= ONENAND_TOTAL_BLOCKS || page >= ONENAND_PAGES_PER_BLOCK || !data || len == 0) {
-        return -1;
-    }
-
-    if (len >= ONENAND_PAGE_SIZE) {
-        return onenand_read_page_raw(block, page, data, 0);
-    }
-
-    uint8_t buf[ONENAND_PAGE_SIZE];
-    int rc = onenand_read_page_raw(block, page, buf, 0);
-    if (rc == 0 || rc == -4) {
-        for (uint32_t i = 0; i < len; i++) {
-            data[i] = buf[i];
-        }
-    }
-    return rc;
 }
 
 /* Static test buffers to prevent stack exhaustion in SYSRAM */
