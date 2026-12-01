@@ -442,9 +442,8 @@ int usb_init(void) {
         wr32(DWC2_DIEPINT(BULK_IN_EP), 0xFFFFFFFFU);
         wr32(DWC2_DOEPINT(BULK_OUT_EP), 0xFFFFFFFFU);
 
-        uint32_t enumspd = (rd32(DWC2_DSTS) & 7U) >> 1;
-        g_bulk_mps = (enumspd == 0U) ? 512U : 64U;
-        g_bulk_mps_shift = (enumspd == 0U) ? 9U : 6U;
+        dwc2_configure_fifos();
+        dwc2_enable_bulk_eps(0);
         g_configured = 1U;
         return 0;
     }
@@ -525,6 +524,11 @@ int usb_send(const void *buf, uint32_t len) {
             return -1;
         }
         offset += chunk;
+    }
+    if ((len & (g_bulk_mps - 1U)) == 0U) {
+        if (dwc2_bulk_in_dma(SRAM_TX_DMA_BUF, 0U) != 0) {
+            return -1;
+        }
     }
     return 0;
 }
