@@ -134,8 +134,17 @@ reset_handler:
     ldr     pc, =.L_relocated
 
 .L_relocated:
-    /* Temporary stack in upper SYSRAM before setup_all_stacks() */
-    ldr     sp, =0x0009FFF0
+    /* Initialize banked stacks while keeping IRQ+FIQ masked */
+    msr     cpsr_c, #0xD1
+    ldr     sp, =0x0008E408
+    msr     cpsr_c, #0xD2
+    ldr     sp, =0x0008D108
+    msr     cpsr_c, #0xD7
+    ldr     sp, =0x0008E308
+    msr     cpsr_c, #0xDB
+    ldr     sp, =0x0008E388
+    msr     cpsr_c, #0xD3
+    ldr     sp, =0x0008E288
     bic     sp, sp, #7
 
     /* Zero .bss */

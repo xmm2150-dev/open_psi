@@ -1,11 +1,12 @@
-# open_psi — Clean-Room Stage-1 PSI Bootloader
+# open_psi — Open-Source Stage-1 PSI Bootloader
 
 Target: **Infineon PMB8815 / XMM2150** (Samsung GT-S5222), **ARM1176JZF-S ARMv6KZ** (`MIDR = 0x410FB767`).
-Hardware-verified clean-room replica of stock `psi_flash.bin` for OneNAND Block 0 Stage-1 boot.
+Hardware-verified open-source replacements for both `psi_flash.bin` (OneNAND Block 0) and `psi_ram.bin` (USB Boot ROM).
 
 ## Build
 ```sh
-make            # ARMv6KZ (default) -> build/open_psi_packed.bin
+make            # Flash PSI (Block 0) -> build/open_psi_packed.bin
+make ram        # USB RAM PSI         -> build/open_psi_ram.bin
 make ARMV5=1    # ARMv5TEJ fallback
 make clean
 ```
