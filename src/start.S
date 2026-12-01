@@ -1,4 +1,4 @@
-/* custom_psi start.S - Boot-ROM-compatible BSR header + PIC relocator (ARM1176JZF-S / ARMv6KZ)
+/* open_psi start.S - Boot-ROM-compatible BSR header + PIC relocator (ARM1176JZF-S / ARMv6KZ)
  * Matches stock psi_flash.bin 512-byte BSR header including 'FAI ' OneNAND Boot ROM table.
  * Dual-entry safe:
  *   - OneNAND boot: Boot ROM loads Block 0 pages into 0x00090000 and jumps to +0x38 (0x00090200).

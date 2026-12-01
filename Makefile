@@ -9,49 +9,47 @@ OBJDUMP := $(CROSS_COMPILE)objdump
 # Build for the real core: ARM (not Thumb), soft-float (VFP opt-in).
 #   Default : -mcpu=arm1176jzf-s -marm -march=armv6zk -mfloat-abi=soft
 #   Fallback: make ARMV5=1 -> -mcpu=arm926ej-s -march=armv5tej
-# Allowed: ARMv6 (UXTH/SXTH/PKH/SEL/REV/SSAT/SMLAD...), ARMv6K
-#   (LDREX/STREX/CLREX/LDREXD/STREXD, WFI/WFE), CPS/SETEND, SRS/RFE.
-# Forbidden (ARMv6T2/v7, not emitted by armv6zk): MOVW/MOVT, BFC/BFI,
-#   UBFX/SBFX, RBIT, MLS, DMB/DSB/ISB, SDIV/UDIV, LDREXB/H/STREXB/H, Thumb-2.
-# VFP: -mfpu=vfp -mfloat-abi=softfp (verify on the specific revision first).
 ifeq ($(ARMV5),1)
 ARCH_FLAGS := -mcpu=arm926ej-s -march=armv5tej
 else
 ARCH_FLAGS := -mcpu=arm1176jzf-s -march=armv6zk
 endif
-CPUFLAGS := $(ARCH_FLAGS) -marm -mfloat-abi=soft
-CFLAGS   := $(CPUFLAGS) -O2 -Wall -Wextra -ffreestanding -fno-builtin -nostdlib -fno-stack-protector -I.
-ASFLAGS  := $(CPUFLAGS)
-LDFLAGS  := -T linker.ld -nostdlib
+CPUFLAGS  := $(ARCH_FLAGS) -marm -mfloat-abi=soft
+CFLAGS    := $(CPUFLAGS) -O2 -Wall -Wextra -ffreestanding -fno-builtin -nostdlib -fno-stack-protector -Isrc
+ASFLAGS   := $(CPUFLAGS)
+LDFLAGS   := -T linker.ld -nostdlib
 
-SRCS_C  := main.c onenand.c
-OBJS    := start.o $(SRCS_C:.c=.o)
-TARGET  := custom_psi
+BUILD_DIR := build
+OBJS      := $(BUILD_DIR)/start.o $(BUILD_DIR)/main.o $(BUILD_DIR)/onenand.o
+TARGET    := open_psi
 
-all: $(TARGET).bin $(TARGET)_packed.bin
+all: $(BUILD_DIR)/$(TARGET).bin $(BUILD_DIR)/$(TARGET)_packed.bin
 
-start.o: start.S
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+$(BUILD_DIR)/start.o: src/start.S | $(BUILD_DIR)
 	$(CC) $(ASFLAGS) -c $< -o $@
 
-onenand.o: onenand.c onenand.h
+$(BUILD_DIR)/onenand.o: src/onenand.c src/onenand.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-main.o: main.c onenand.h
+$(BUILD_DIR)/main.o: src/main.c src/onenand.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(TARGET).elf: $(OBJS) linker.ld
+$(BUILD_DIR)/$(TARGET).elf: $(OBJS) linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) -o $@
 
-$(TARGET).bin: $(TARGET).elf
+$(BUILD_DIR)/$(TARGET).bin: $(BUILD_DIR)/$(TARGET).elf
 	$(OBJCOPY) -O binary $< $@
 
-$(TARGET)_packed.bin: $(TARGET).bin pack_bsr.py
+$(BUILD_DIR)/$(TARGET)_packed.bin: $(BUILD_DIR)/$(TARGET).bin pack_bsr.py
 	python3 pack_bsr.py $< $@
 
-dis: $(TARGET).elf
+dis: $(BUILD_DIR)/$(TARGET).elf
 	$(OBJDUMP) -d $<
 
 clean:
-	rm -f *.o $(TARGET).elf $(TARGET).bin $(TARGET)_packed.bin
+	rm -rf $(BUILD_DIR)
 
 .PHONY: all clean dis
