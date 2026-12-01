@@ -212,10 +212,24 @@ static void dwc2_enable_bulk_eps(int reset_pid) {
 }
 
 static void ep0_arm_setup(void) {
-    wr32(DWC2_DOEPTSIZ(0U), (3U << 29) | (1U << 19) | 24U);
+    wr32(DWC2_DOEPTSIZ(0U), (1U << 29) | (1U << 19) | 8U);
     wr32(DWC2_DOEPDMA(0U), (uint32_t)EP0_SETUP_BUF);
     cp15_drain_write_buffer();
-    wr32(DWC2_DOEPCTL(0U), (rd32(DWC2_DOEPCTL(0U)) & ~0x3U) | DEPCTL_EPENA | DEPCTL_CNAK);
+    uint32_t ctl = rd32(DWC2_DOEPCTL(0U)) & ~(DEPCTL_STALL | DEPCTL_SNAK | 0x3U);
+    wr32(DWC2_DOEPCTL(0U), ctl | DEPCTL_EPENA | DEPCTL_CNAK);
+}
+
+static void ep0_status_out(void) {
+    wr32(DWC2_DOEPINT(0U), 0xFFFFFFFFU);
+    wr32(DWC2_DOEPTSIZ(0U), (1U << 19) | 0U);
+    wr32(DWC2_DOEPDMA(0U), (uint32_t)EP0_DATA_BUF);
+    cp15_drain_write_buffer();
+    uint32_t ctl = rd32(DWC2_DOEPCTL(0U)) & ~(DEPCTL_STALL | DEPCTL_SNAK | 0x3U);
+    wr32(DWC2_DOEPCTL(0U), ctl | DEPCTL_EPENA | DEPCTL_CNAK);
+
+    volatile uint32_t t = 5000000U;
+    while (((rd32(DWC2_DOEPINT(0U)) & DOEPINT_XFERCOMPL) == 0U) && --t) {}
+    wr32(DWC2_DOEPINT(0U), 0xFFFFFFFFU);
 }
 
 static void ep0_send_data(const void *buf, uint32_t len) {
@@ -223,10 +237,12 @@ static void ep0_send_data(const void *buf, uint32_t len) {
         safe_memcpy(EP0_DATA_BUF, buf, len);
     }
     uint32_t pktcnt = (len == 0U) ? 1U : ((len + 63U) / 64U);
+    wr32(DWC2_DIEPINT(0U), 0xFFFFFFFFU);
     wr32(DWC2_DIEPTSIZ(0U), (pktcnt << 19) | (len & 0x7FFFFU));
     wr32(DWC2_DIEPDMA(0U), (uint32_t)EP0_DATA_BUF);
     cp15_drain_write_buffer();
-    wr32(DWC2_DIEPCTL(0U), (rd32(DWC2_DIEPCTL(0U)) & ~0x3U) | DEPCTL_EPENA | DEPCTL_CNAK);
+    uint32_t ctl = rd32(DWC2_DIEPCTL(0U)) & ~(DEPCTL_STALL | DEPCTL_SNAK | DEPCTL_EPDIS | 0x3U);
+    wr32(DWC2_DIEPCTL(0U), ctl | DEPCTL_EPENA | DEPCTL_CNAK);
 
     volatile uint32_t t = 5000000U;
     while (((rd32(DWC2_DIEPINT(0U)) & DIEPINT_XFERCOMPL) == 0U) && --t) {}
@@ -234,7 +250,7 @@ static void ep0_send_data(const void *buf, uint32_t len) {
 }
 
 static void ep0_handle_setup(void) {
-    const uint8_t *s = EP0_SETUP_BUF;
+    volatile const uint8_t *s = (volatile const uint8_t *)EP0_SETUP_BUF;
     uint8_t bmReq = s[0];
     uint8_t bReq  = s[1];
     uint16_t wVal = (uint16_t)s[2] | ((uint16_t)s[3] << 8);
@@ -266,6 +282,7 @@ static void ep0_handle_setup(void) {
             if (ptr != 0) {
                 if (dlen > wLen) dlen = wLen;
                 ep0_send_data(ptr, dlen);
+                ep0_status_out();
             } else {
                 wr32(DWC2_DIEPCTL(0U), rd32(DWC2_DIEPCTL(0U)) | DEPCTL_STALL);
             }
@@ -273,12 +290,14 @@ static void ep0_handle_setup(void) {
             EP0_DATA_BUF[0] = 0U;
             EP0_DATA_BUF[1] = 0U;
             ep0_send_data(EP0_DATA_BUF, (wLen < 2U) ? wLen : 2U);
+            ep0_status_out();
         } else {
             ep0_send_data(0, 0U);
         }
     } else if ((bmReq & 0x60U) == 0x20U) { /* CDC class requests */
         if (bReq == 0x21U) { /* GET_LINE_CODING */
             ep0_send_data(s_cdc_line_coding, (wLen < 7U) ? wLen : 7U);
+            ep0_status_out();
         } else { /* SET_LINE_CODING (0x20) / SET_CONTROL_LINE_STATE (0x22) */
             ep0_send_data(0, 0U);
         }
@@ -295,6 +314,8 @@ void usb_poll_ep0(void) {
     if (gint & GINTSTS_USBRST) {
         wr32(DWC2_GINTSTS, GINTSTS_USBRST);
         wr32(DWC2_DCFG, rd32(DWC2_DCFG) & ~DCFG_DEVADDR_MASK);
+        wr32(DWC2_DIEPCTL(0U), rd32(DWC2_DIEPCTL(0U)) & ~(DEPCTL_STALL | 0x3U));
+        wr32(DWC2_DOEPCTL(0U), rd32(DWC2_DOEPCTL(0U)) & ~(DEPCTL_STALL | 0x3U));
         g_configured = 0U;
         ep0_arm_setup();
     }
@@ -312,30 +333,65 @@ void usb_poll_ep0(void) {
     }
 }
 
-/* FUN_0008b2fc: Infineon USB PHY / SCU+0x900 init */
-static void usb_phy_init(void) {
+/*
+ * FUN_00085a18: PMU/AFE USB-PHY power/mux bring-up (0xE4A00000).
+ *
+ * Stock PSI calls this from FUN_0008c054 immediately after FUN_0008b2fc
+ * (USB PHY init) and before the USB HAL init.  It resets the PMU/AFE block
+ * (0xE4A00004: 0 -> 0x100) and toggles the PHY clock/config mux bits
+ * 18..19 of 0xE4A00220 (clear, poll, set, poll).
+ *
+ * The warm-handover path never needs it (the Boot ROM already did it), but
+ * a cold DWC2/PHY re-init without this leaves the PHY unpowered/unclocked,
+ * so the core never connects and the host never enumerates.
+ */
+static void usb_pmu_afe_phy_power(void) {
+    wr32(0xE4A00004U, 0U);
+    for (volatile uint32_t i = 0U; i < 1000U; i++) {}
+
+    wr32(0xE4A00004U, 0x100U);
+    for (uint32_t i = 0U; i < 150U && rd32(0xE4A00004U) != 0x100U; i++) {}
+
+    for (uint32_t i = 0U;
+         i < 150U && (rd32(0xE4A00220U) & 0x003C0000U) != 0U; i++) {
+        wr32(0xE4A00220U, rd32(0xE4A00220U) & ~0x003C0000U);
+    }
+    for (uint32_t i = 0U;
+         i < 150U && (rd32(0xE4A00220U) & 0x003C0000U) != 0x003C0000U; i++) {
+        wr32(0xE4A00220U, rd32(0xE4A00220U) | 0x003C0000U);
+    }
+}
+
+/* FUN_0008b2fc: Infineon USB PHY / SCU+0x900 init (stock pulse: set b3, clear b3, set b3) */
+static int usb_phy_init(void) {
     uint32_t v = rd32(SCU_BASE + 0x900U);
     v &= ~3U;
     v |= 0xCU;
     v &= ~0x300U;
-    wr32(SCU_BASE + 0x900U, v);
+    wr32(SCU_BASE + 0x900U, v); /* FUN_0008c054 first write: b2+b3 high */
 
     v &= ~8U;
     wr32(SCU_BASE + 0x900U, v);
-    for (volatile uint32_t i = 0U; i < 2000U; i++) {}
+    for (volatile uint32_t i = 0U; i < 100000U; i++) {}
 
     wr32(USB_PHY_BASE + 0x10U, 0x00000625U);
-    while ((rd32(USB_PHY_BASE + 0x144U) & 1U) != 0U) {}
+    int rc = ((rd32(USB_PHY_BASE + 0x144U) & 1U) == 0U) ? 0 : -1;
 
     wr32(SCU_BASE + 0x900U, v | 8U);
+    return rc;
 }
 
 static int usb_cold_init(void) {
-    usb_phy_init();
+    if (usb_phy_init() != 0) {
+        return -1;
+    }
+    usb_pmu_afe_phy_power();
 
-    wr32(DWC2_GUSBCFG, rd32(DWC2_GUSBCFG) & ~(1U << 6));
+    wr32(DWC2_GUSBCFG, rd32(DWC2_GUSBCFG) | (1U << 6)); /* FS PHY before core reset */
     wr32(DWC2_GRSTCTL, rd32(DWC2_GRSTCTL) | GRSTCTL_CSFTRST);
     while ((rd32(DWC2_GRSTCTL) & GRSTCTL_CSFTRST) != 0U) {}
+    wr32(DWC2_GRSTCTL, rd32(DWC2_GRSTCTL) | (1U << 1));
+    while ((rd32(DWC2_GRSTCTL) & (1U << 1)) != 0U) {}
     while ((rd32(DWC2_GRSTCTL) & GRSTCTL_AHBIDLE) == 0U) {}
 
     wr32(DWC2_GRSTCTL, rd32(DWC2_GRSTCTL) | GRSTCTL_RXFFLSH);
@@ -345,14 +401,17 @@ static int usb_cold_init(void) {
     wr32(DWC2_DAINTMSK, 0U);
     wr32(DWC2_GUSBCFG, rd32(DWC2_GUSBCFG) | (1U << 30)); /* ForceDevMode */
     wr32(DWC2_DCTL, rd32(DWC2_DCTL) | DCTL_SFTDISCON);
-    wr32(DWC2_GAHBCFG, (rd32(DWC2_GAHBCFG) & ~0x1FU) | GAHBCFG_DMAEN);
+    wr32(DWC2_GAHBCFG, (rd32(DWC2_GAHBCFG) & ~0x1FU) | 2U | GAHBCFG_DMAEN);
 
+    /* FS PHY configuration matching live hardware (GUSBCFG=0x2447, DCFG DevSpd=3) */
     uint32_t gcfg = rd32(DWC2_GUSBCFG);
-    gcfg &= ~((1U << 17) | (1U << 7) | (1U << 5) | (1U << 3) | (0xFU << 10));
-    gcfg |= (1U << 4) | 0x1400U | 7U;
+    gcfg &= ~((1U << 17) | (1U << 7) | (1U << 5) | (1U << 4) | (1U << 3) | (0xFU << 10));
+    gcfg |= (1U << 6) | 0x2400U | 7U;
     wr32(DWC2_GUSBCFG, gcfg);
 
-    wr32(DWC2_DCFG, (rd32(DWC2_DCFG) & ~3U) | 4U); /* Device mode FS/HS */
+    wr32(DWC2_DCFG, (rd32(DWC2_DCFG) & ~3U) | 7U); /* DevSpd=3 (FS) + NZStsOUTHShk */
+    dwc2_configure_fifos();
+    wr32(DWC2_GINTSTS, 0xFFFFFFFFU);
     wr32(DWC2_DCTL, rd32(DWC2_DCTL) & ~DCTL_SFTDISCON); /* Connect */
 
     g_configured = 0U;
