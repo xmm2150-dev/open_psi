@@ -22,7 +22,7 @@
 #define MAGIC_RDMP_HELLO        0x504D4452U /* 'RDMP' */
 #define MAGIC_CMD_READ          0x44414552U /* 'READ' */
 #define MAGIC_CMD_NAND_READ     0x444E414EU /* 'NAND' */
-#define MAGIC_CMD_DUMP_BOOTROM  0x42524F4DU /* 'BROM' */
+#define MAGIC_CMD_DUMP_BOOTROM  0x42524F4DU /* wire bytes "MORB" (reversed "BROM") */
 #define MAGIC_CMD_OTP_READ      0x5250544FU /* 'OTPR' */
 #define MAGIC_CMD_PING          0x474E4950U /* 'PING' */
 #define MAGIC_CMD_REBOOT        0x54424552U /* 'REBT' */

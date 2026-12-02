@@ -1,27 +1,48 @@
 # open_psi — Open-Source Stage-1 PSI Bootloader
 
 Target: **Infineon PMB8815 / XMM2150** (Samsung GT-S5222), **ARM1176JZF-S ARMv6KZ** (`MIDR = 0x410FB767`).
-Hardware-verified open-source replacements for both `psi_flash.bin` (OneNAND Block 0) and `psi_ram.bin` (USB Boot ROM).
+
+Open-source replacement for both `psi_flash.bin` (OneNAND Block 0) and `psi_ram.bin` (USB Boot ROM upload). It is the **only supported Stage-1** of the suite: `openIFWD` embeds both images and never loads a vendor PSI or a separate SDRAM Stage-2 agent.
 
 ## Build
 ```sh
 make            # Flash PSI (Block 0) -> build/open_psi_packed.bin
 make ram        # USB RAM PSI         -> build/open_psi_ram.bin
 make ARMV5=1    # ARMv5TEJ fallback
+make dis        # disassemble the flash image
+make dis-ram    # disassemble the RAM image
 make clean
 ```
 
 - Toolchain flags: `-mcpu=arm1176jzf-s -marm -march=armv6zk -mfloat-abi=soft`, freestanding, no libc, no Thumb-2.
 - Forbidden: `CP15 c12` (VBAR), `MOVW/MOVT`, `BFC/BFI/UBFX/SBFX`, `RBIT`, `MLS`, `DMB/DSB/ISB`, `SDIV/UDIV`.
+- The host-side C arrays in `openIFWD/src/open_psi_*_embedded.c` are generated from `build/*.bin` by `python3 gen_embedded.py` (run it after rebuilding if you change the PSI).
 
 ## Sources & footprint
+- `start.S` / `main.c` — flash variant: BSR header, PIC relocation, bring-up, `OIMG`/SLB load and jump.
+- `start_ram.S` / `main_ram.c` — USB RAM variant: bring-up, DWC2 USB (`0xE2200000`) enumeration, `RESP`/`PONG` beacon, command dispatch.
+- `board.c` / `board.h` — clocks, SDRAM controller, EBU/OneNAND `SYS_CFG1`, TCM/SCTLR, high vectors.
 - `onenand_read.c` — register accessors, `read_ids`, `read_page[_raw]`. **The only OneNAND code linked into the flash image.**
-- `onenand_write.c` — `init`, unlock, erase, program, self-test/ECC-test, test buffers. Not linked into `psi_flash`; reserved for the RAM agent.
-- `main.c` / `start.S` — flash variant (bring-up + SLB load + jump), `main_ram.c` / `start_ram.S` — USB RAM variant.
-- Current sizes: `open_psi_packed.bin` **2 496 B** (512 B BSR + 1 984 B code, `.bss` 8 B), `open_psi_ram.bin` **17 676 B**. The flash image contains no path that can program or erase the NAND.
+- `onenand_write.c` — `init`, unlock, erase, program, self-test/ECC-test, test buffers. Linked into the RAM image only.
+- `usb.c` / `usb.h` — DWC2 device stack (EP0/EP `0x02`/EP `0x83`).
+- `ofls.c` — OFLS v2 command server (flashing); `dump.c` — RDMP dump server (memory/ROM/OTP/NAND); `agent.h` — command IDs and dispatch: `cmd[0] == 'OFLS'` -> `ofls_handle()`, everything else -> `dump_handle()`.
+- `crc32.c`, `saferead.S` — batched-write CRC32 and abort-tolerant word reads for MMIO scans; `oimg.h` — 64-byte OIMG header definition.
+
+Current sizes (hardware-verified images): `open_psi_packed.bin` **3 256 B** (512-byte BSR header + 2 744-byte payload), `open_psi_ram.bin` **12 200 B**. The flash image contains no path that can program or erase the NAND.
+
+## RAM variant: unified Stage-1 + Stage-2
+`open_psi_ram.bin` is uploaded by the Boot ROM command `0x30` to `0x00080000` and immediately acts as the complete agent (no SDRAM Stage-2 upload):
+
+1. Initializes clocks, SDRAM, EBU and the DWC2 USB controller (`0xE2200000`).
+2. Sends a 16-byte readiness beacon on Bulk IN (`EP 0x83`): `'RESP'`, status `0`, protocol version `2`, `'PONG'`.
+3. Serves **OFLS v2** commands `0x01..0x0F` (ping, flash ID, block erase, page read/write, raw/spare variants, batched `0x0A..0x0D` up to 64 pages, `RAM_WRITE` `0x0E`, `RAM_EXEC` `0x0F`).
+4. Serves **RDMP** dump commands, dispatched when the first command word is not `'OFLS'`: `PING`, `READ`, `NAND`, `MORB`, `OTPR`, `REBT` (16-byte frames, `checksum = magic ^ addr ^ length`).
+5. `RAM_WRITE` copies host data to SDRAM `0x60000000..0x63FFFFFF`; `RAM_EXEC` soft-disconnects USB and branches to the entry address (`0x6000_0000..0x63FF_FFFF` or SYSRAM `0x00080000..0x000BFFFF`).
+
+Wire details: `openIFWD/Documentation/protocol.txt`; host side: `openIFWD/src/flasher.c` (`flasher_start_stage1`).
 
 ## Layout & Boot Flow
-- **BSR Header (512 B):** `'liHU'`, `'CJKT'`, verbatim `'FAI '` table (`+0x50..+0xF8`), `+0x30 = 0x00080000`, `+0x34 = 0xFFF7FFFF`, `+0x38 = 0x00090200`, `+0x1FC` XOR-32.
-- **PIC Relocation:** Relocates from Boot ROM OneNAND load address `0x00090000` down to `0x00080000` (also works directly when loaded at `0x00080000` via USB `0x30`).
-- **Hardware Bring-Up:** Passworded `SCU+0x24/0x28` init, banked stacks, TCM + `SCTLR`, SDRAM controller (`0xE49010A0` + `SCU+0x44`), EBU (`0xE8000000`) + OneNAND `SYS_CFG1 = 0xC6F2`, timer (`0xE4500000`), high vectors (`0xFFFF0000`).
-- **Stage-2 SLB Load:** Reads 139 pages from OneNAND Block 2, Page 2 into SDRAM `0x60000000` and jumps to `0x60000400`.
+- **BSR Header (512 B):** `'liHU'` (`+0x04`), flags `0xFFFFD003` (`+0x08`), type `1` (`+0x0C`), payload length (`+0x10`), RSA slots `+0x14..+0x2C` = `0xFFFFFFFF` (unsigned), verbatim `'FAI '` OneNAND boot-Rom table (`+0x50..+0xF8`), `+0x30 = 0x00080000`, `+0x34 = 0xFFF7FFFF`, `+0x38 = 0x00090200`, `+0x3C = 'CJKT'`, `+0x1FC` XOR-32 of the first 127 words.
+- **PIC Relocation:** OneNAND boot makes the Boot ROM load Block 0 at `0x00090000` and jump to `0x00090200`; `reset_handler` copies the whole image down to `0x00080000` and continues there. USB `0x30` boot already loads it at `0x00080000` and branches to `+0x000`.
+- **Hardware Bring-Up:** passworded `SCU+0x24/0x28` init, banked stacks, TCM + `SCTLR`, SDRAM controller (`0xE49010A0` + `SCU+0x44`), EBU (`0xE8000000`) + OneNAND `SYS_CFG1 = 0xC6F2`, timer (`0xE4500000`), high vectors (`0xFFFF0000`).
+- **Flash-variant Stage-2 hand-off:** reads OneNAND Block 2 Page 0; if it holds an `OIMG` header (valid magic/version, CRC32 over payload, SDRAM load/entry range checked) the payload is streamed to `load_addr` and `entry_addr` is called; otherwise the stock SLB is loaded from Block 2 Page 2 (139 pages -> `0x60000000`, entry `0x60000400`).

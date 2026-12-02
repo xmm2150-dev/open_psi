@@ -34,6 +34,12 @@ void psi_ram_main(void) {
     board_init_clocks_and_mem();
     install_abort_handler(0xFFFF0000U);
 
+    /* Stash CP15 MIDR (Main ID) into SDRAM for the host-side `openifwd cpuid`
+     * command, which reads it over USB with the RDMP READ command. */
+    uint32_t midr;
+    __asm__ volatile ("mrc p15, 0, %0, c0, c0, 0" : "=r" (midr));
+    *(volatile uint32_t *)0x60070000U = midr;
+
     if (usb_init() != 0) {
         for (;;) {}
     }
