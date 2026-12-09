@@ -44,25 +44,36 @@ void psi_ram_main(void) {
         for (;;) {}
     }
 
-    /* Send 16-byte readiness beacon ('RESP', status=0, version, 'PONG') */
+    /* Send 16-byte readiness beacon ('RESP', status=0, version, 'PONG').
+     * If the warm session turns out to be unusable, fall back once to a cold
+     * re-init: the device re-enumerates and the host retries the handshake. */
     uint32_t beacon[4];
     beacon[0] = MAGIC_RESP;
     beacon[1] = 0U;
     beacon[2] = AGENT_PROTOCOL_VERSION;
     beacon[3] = MAGIC_PONG;
-    if (usb_send(beacon, sizeof(beacon)) != 0) {
+    int beacon_ok = (usb_send(beacon, sizeof(beacon)) == 0);
+    if (!beacon_ok) {
+        if (usb_recover_cold() == 0) {
+            beacon_ok = (usb_send(beacon, sizeof(beacon)) == 0);
+        }
+    }
+    if (!beacon_ok) {
         for (;;) {}
     }
 
-    uint32_t cmd[4];
+    /* OFLS v4 only: 32-byte frames dispatched on the magic word. Anything
+     * else (legacy v2/v3/RDMP hosts are intentionally unsupported) is
+     * dropped after flushing the RX FIFO so the stream stays aligned. */
+    static uint32_t cmd_words[OFLS4_HDR_SIZE / 4U];
     for (;;) {
-        if (usb_recv(cmd, sizeof(cmd)) != 0) {
+        if (usb_recv(cmd_words, sizeof(cmd_words)) != 0) {
             continue;
         }
-        if (cmd[0] == MAGIC_OFLS_CMD) {
-            ofls_handle(cmd);
+        if (cmd_words[0] == MAGIC_OFLS4_CMD) {
+            ofls4_handle((ofls4_req_t *)cmd_words);
         } else {
-            dump_handle(cmd);
+            usb_flush_rx();
         }
     }
 }

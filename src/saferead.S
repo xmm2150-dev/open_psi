@@ -1,12 +1,16 @@
-/* saferead.S - Data Abort recovery for the PMB8815 RAM Dumper
+/* saferead.S - Data Abort recovery for the PMB8815 RAM agent
  *
- * The dumper runs with the PSI vector table (high vectors at 0xFFFF0000).
+ * The agent runs with the PSI vector table (high vectors at 0xFFFF0000).
  * A read from an unmapped/protected MMIO address raises a Data Abort and,
  * without a handler, kills the USB session. This file installs a tiny
  * recovery handler and provides safe_read32():
  *
- *   - on a fault: g_abort_flag = 1, return to the recovery label
- *   - safe_read32() returns -1 and writes 0xFFFFFFFF to *out
+ *   - only a fault raised *inside* safe_read32() is recovered: the handler
+ *     sets g_abort_flag, returns -1 as the loaded value and resumes at the
+ *     recovery label;
+ *   - any other (stray) Data Abort sets the error flag and halts
+ *     deterministically instead of jumping to a stale recovery address with
+ *     corrupted caller state.
  *
  * It does not recover from a permanent AHB wait (no abort is raised in that
  * case); it only handles real Data Aborts.
@@ -36,12 +40,18 @@ safe_read32:
     ldr     r2, =g_abort_flag
     mov     r3, #0
     str     r3, [r2]
-    adr     r3, 1f
     ldr     r2, =g_recover_pc
+    adr     r3, 1f
+    str     r3, [r2]
+    ldr     r2, =g_safe_read_active
+    mov     r3, #1
     str     r3, [r2]
     ldr     r3, [r0]               @ may fault
 1:
-    str     r3, [r12]
+    str     r3, [r12]              @ store loaded value (or -1 from the handler)
+    ldr     r2, =g_safe_read_active
+    mov     r3, #0
+    str     r3, [r2]
     ldr     r2, =g_abort_flag
     ldr     r2, [r2]
     cmp     r2, #0
@@ -49,9 +59,14 @@ safe_read32:
     movne   r0, #-1
     bx      lr
 
-/* Data Abort handler: mark the fault, skip the load, return to recovery. */
+/* Data Abort handler: recover only when the fault came from safe_read32(). */
     .global safe_abort_handler
 safe_abort_handler:
+    ldr     r2, =g_safe_read_active
+    ldr     r2, [r2]
+    cmp     r2, #0
+    beq     .L_stray_abort
+
     ldr     r2, =g_abort_flag
     mov     r3, #1
     str     r3, [r2]
@@ -60,6 +75,15 @@ safe_abort_handler:
     ldr     r2, [r2]
     movs    pc, r2
 
+.L_stray_abort:
+    /* Unexpected fault outside safe_read32: mark and halt; never jump to an
+     * unverified address with the caller's registers. */
+    ldr     r2, =g_abort_flag
+    mov     r3, #1
+    str     r3, [r2]
+.L_stray_halt:
+    b       .L_stray_halt
+
     .data
     .align 2
     .global g_abort_flag
@@ -67,4 +91,7 @@ g_abort_flag:
     .word   0
     .global g_recover_pc
 g_recover_pc:
+    .word   0
+    .global g_safe_read_active
+g_safe_read_active:
     .word   0

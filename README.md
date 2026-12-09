@@ -25,19 +25,19 @@ make clean
 - `onenand_read.c` — register accessors, `read_ids`, `read_page[_raw]`. **The only OneNAND code linked into the flash image.**
 - `onenand_write.c` — `init`, unlock, erase, program, self-test/ECC-test, test buffers. Linked into the RAM image only.
 - `usb.c` / `usb.h` — DWC2 device stack (EP0/EP `0x02`/EP `0x83`).
-- `ofls.c` — OFLS v2 command server (flashing); `dump.c` — RDMP dump server (memory/ROM/OTP/NAND); `agent.h` — command IDs and dispatch: `cmd[0] == 'OFLS'` -> `ofls_handle()`, everything else -> `dump_handle()`.
+- `ofls4.c` — OFLS v4 command server (flashing + dumps + jobs in one handler; the old `ofls.c`/`dump.c` split and the unpublished v3 draft are replaced — v2 remains in git history). `agent.h` — v4 wire definitions (frames, caps, statuses, commands). `main_ram.c` dispatches solely on the `OFL4` magic; anything else is dropped after an RX flush. `usb.c` additionally exposes single-chunk async DMA (`usb_send/recv_async_start/poll`) used by the ping-pong `NAND_WRITE_AT` stream, plus `usb_flush_rx()` for header/session resync.
 - `crc32.c`, `saferead.S` — batched-write CRC32 and abort-tolerant word reads for MMIO scans; `oimg.h` — 64-byte OIMG header definition.
 
-Current sizes (hardware-verified images): `open_psi_packed.bin` **3 256 B** (512-byte BSR header + 2 744-byte payload), `open_psi_ram.bin` **12 200 B**. The flash image contains no path that can program or erase the NAND.
+Current sizes: `open_psi_packed.bin` **3 256 B** (512-byte BSR header + 2 744-byte payload; hardware-verified), `open_psi_ram.bin` **30 160 B** (OFLS v4; host-tested via the mock transport, **hardware verification still pending** — do not mistake it for the v2 hardware-verified build). The flash image contains no path that can program or erase the NAND.
 
 ## RAM variant: unified Stage-1 + Stage-2
 `open_psi_ram.bin` is uploaded by the Boot ROM command `0x30` to `0x00080000` and immediately acts as the complete agent (no SDRAM Stage-2 upload):
 
 1. Initializes clocks, SDRAM, EBU and the DWC2 USB controller (`0xE2200000`).
-2. Sends a 16-byte readiness beacon on Bulk IN (`EP 0x83`): `'RESP'`, status `0`, protocol version `2`, `'PONG'`.
-3. Serves **OFLS v2** commands `0x01..0x0F` (ping, flash ID, block erase, page read/write, raw/spare variants, batched `0x0A..0x0D` up to 64 pages, `RAM_WRITE` `0x0E`, `RAM_EXEC` `0x0F`).
-4. Serves **RDMP** dump commands, dispatched when the first command word is not `'OFLS'`: `PING`, `READ`, `NAND`, `MORB`, `OTPR`, `REBT` (16-byte frames, `checksum = magic ^ addr ^ length`).
-5. `RAM_WRITE` copies host data to SDRAM `0x60000000..0x63FFFFFF`; `RAM_EXEC` soft-disconnects USB and branches to the entry address (`0x6000_0000..0x63FF_FFFF` or SYSRAM `0x00080000..0x000BFFFF`).
+2. Sends a 16-byte readiness beacon on Bulk IN (`EP 0x83`): `'RESP'`, status `0`, protocol version `4`, `'PONG'`.
+3. Serves **OFLS v4** commands `0x01..0x1B` (HELLO negotiation, flash ID, sliced erase & jobs, page read/write, raw/spare variants, batched `0x0A..0x0D` up to 64 pages, `RAM_WRITE` `0x0E`, `RAM_EXEC` `0x0F`, streaming `NAND_READ_AT`/`NAND_WRITE_AT`, `VERIFY_PAGES`, sparse writes, `GET_STATS`).
+4. Serves the dump commands merged into OFLS v4: `MEM_READ` (abort-tolerant), `MEM_WRITE` (SDRAM/SYSRAM only, CRC-before-copy), `NAND_READ_AT`, `OTP_READ`. There is no separate RDMP dispatch any more.
+5. `RAM_WRITE` (chunked, <=131072 B/request) copies CRC-verified host data to SDRAM `0x60000000..0x63FFFFFF`; `RAM_EXEC` soft-disconnects USB and branches to the entry address (`0x6000_0000..0x63FF_FFFF` or SYSRAM `0x00080000..0x000BFFFF`).
 
 Wire details: `openIFWD/Documentation/protocol.txt`; host side: `openIFWD/src/flasher.c` (`flasher_start_stage1`).
 

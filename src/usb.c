@@ -74,6 +74,7 @@
 #define EP_TYPE_BULK        (2U << 18)
 
 #define DIEPINT_XFERCOMPL   (1U << 0)
+#define DEPINT_EPDISBLD     (1U << 1)
 #define DIEPINT_TIMEOUT     (1U << 3)
 #define DOEPINT_XFERCOMPL   (1U << 0)
 #define DOEPINT_SETUP       (1U << 3)
@@ -422,6 +423,83 @@ static int usb_cold_init(void) {
     return 0;
 }
 
+/* ---------------------------------------------------------------------------
+ * Warm handover (Boot ROM already enumerated the device) support.
+ *
+ * The ROM leaves DWC2 with EP0 and the bulk endpoints armed and its own DMA
+ * state. Taking that state over as-is is fragile, so we put the device side
+ * into a deterministic state first: mask interrupts, disable every endpoint
+ * we use, flush FIFOs, clear stale interrupts, (re)configure FIFOs, re-arm
+ * EP0 and enable the bulk endpoints with Data0 toggle. If any sanity check
+ * fails, usb_init() falls back to a full cold re-initialisation (the device
+ * re-enumerates and the host re-opens the device).
+ * ------------------------------------------------------------------------- */
+
+#define DEPINT_EPDISBLD_BIT  DEPINT_EPDISBLD
+
+static int dwc2_core_present(void) {
+    return (rd32(DWC2_GSNPSID) == 0x4F54270AU);
+}
+
+static void dwc2_mask_all_interrupts(void) {
+    wr32(DWC2_GINTMSK, 0U);
+    wr32(DWC2_DAINTMSK, 0U);
+    wr32(DWC2_DIEPMSK, 0U);
+    wr32(DWC2_DOEPMSK, 0U);
+    wr32(DWC2_GAHBCFG, (rd32(DWC2_GAHBCFG) & ~GAHBCFG_GLBLINTR) | GAHBCFG_DMAEN);
+}
+
+static void dwc2_clear_pending_irqs(void) {
+    wr32(DWC2_GINTSTS, 0xFFFFFFFFU);
+    for (uint32_t i = 0U; i <= 3U; i++) {
+        wr32(DWC2_DIEPINT(i), 0xFFFFFFFFU);
+        wr32(DWC2_DOEPINT(i), 0xFFFFFFFFU);
+    }
+}
+
+/* Disable one endpoint (if enabled) and leave it unstalled with NAK cleared. */
+static void dwc2_ep_force_idle(uint32_t ctl_reg, uint32_t int_reg) {
+    uint32_t ctl = rd32(ctl_reg);
+    if ((ctl & DEPCTL_EPENA) != 0U) {
+        wr32(ctl_reg, ctl | DEPCTL_EPDIS);
+        for (uint32_t i = 0U; i < 10000U; i++) {
+            if ((rd32(int_reg) & DEPINT_EPDISBLD_BIT) != 0U) break;
+        }
+    }
+    ctl = rd32(ctl_reg);
+    ctl &= ~(DEPCTL_EPENA | DEPCTL_EPDIS | DEPCTL_STALL | DEPCTL_SNAK);
+    ctl |= DEPCTL_CNAK;
+    wr32(ctl_reg, ctl);
+    wr32(int_reg, 0xFFFFFFFFU);
+}
+
+static int usb_warm_rearm(void) {
+    /* Sanity checks: the core must be alive and the ROM session enumerated. */
+    if (!dwc2_core_present()) return -1;
+    if ((rd32(DWC2_DCTL) & DCTL_SFTDISCON) != 0U) return -1;
+    if ((rd32(DWC2_DCFG) & DCFG_DEVADDR_MASK) == 0U) return -1;
+
+    dwc2_mask_all_interrupts();
+
+    /* Deterministic endpoint state: never reuse the ROM's armed transfers. */
+    dwc2_ep_force_idle(DWC2_DOEPCTL(0U), DWC2_DOEPINT(0U));
+    dwc2_ep_force_idle(DWC2_DIEPCTL(0U), DWC2_DIEPINT(0U));
+    dwc2_ep_force_idle(DWC2_DOEPCTL(BULK_OUT_EP), DWC2_DOEPINT(BULK_OUT_EP));
+    dwc2_ep_force_idle(DWC2_DIEPCTL(BULK_IN_EP), DWC2_DIEPINT(BULK_IN_EP));
+
+    dwc2_flush_rx_fifo();
+    dwc2_flush_tx_fifo(0x10U);
+    dwc2_clear_pending_irqs();
+
+    dwc2_configure_fifos();
+    dwc2_clear_pending_irqs();
+
+    ep0_arm_setup();
+    dwc2_enable_bulk_eps(1); /* reset data toggle to DATA0 */
+    g_configured = 1U;
+    return 0;
+}
+
 int usb_init(void) {
     /* Initialize Stage-2 compatibility descriptor */
     for (uint32_t i = 0U; i < 32U; i++) {
@@ -429,29 +507,26 @@ int usb_init(void) {
     }
     g_psi_desc[2] = 1U;
 
-    /* Check if Boot ROM already enumerated DWC2 (warm handover) */
-    uint32_t dctl = rd32(DWC2_DCTL);
-    uint32_t dcfg = rd32(DWC2_DCFG);
-    if ((dctl & DCTL_SFTDISCON) == 0U && (dcfg & DCFG_DEVADDR_MASK) != 0U) {
-        /* Polling mode: keep DMA enabled, mask global interrupts */
-        wr32(DWC2_GINTMSK, 0U);
-        wr32(DWC2_DAINTMSK, 0U);
-        wr32(DWC2_GAHBCFG, (rd32(DWC2_GAHBCFG) & ~GAHBCFG_GLBLINTR) | GAHBCFG_DMAEN);
-
-        wr32(DWC2_GINTSTS, 0xFFFFFFFFU);
-        wr32(DWC2_DIEPINT(BULK_IN_EP), 0xFFFFFFFFU);
-        wr32(DWC2_DOEPINT(BULK_OUT_EP), 0xFFFFFFFFU);
-
-        dwc2_configure_fifos();
-        dwc2_enable_bulk_eps(0);
-        g_configured = 1U;
+    if (usb_warm_rearm() == 0) {
         return 0;
     }
 
+    /* Warm takeover failed: do a full cold init (device re-enumerates and the
+     * host has to re-open the USB device). */
     return usb_cold_init();
 }
 
-static int dwc2_bulk_in_dma(const void *dma_buf, uint32_t len) {
+/* Explicit cold recovery, used by the boot path when the warm session turns
+ * out to be unusable (e.g. the first beacon transfer times out). */
+int usb_recover_cold(void) {
+    return usb_cold_init();
+}
+
+/* Asynchronous single-chunk bulk transfers (one outstanding per direction).
+ * The synchronous wrappers below keep the exact same register sequence and
+ * behaviour as before; the async pair lets streaming handlers overlap a
+ * DWC2 DMA transfer with OneNAND work on the other buffer (ping-pong). */
+static int dwc2_bulk_in_start(const void *dma_buf, uint32_t len) {
     uint32_t mps = g_bulk_mps;
     uint32_t pktcnt = (len == 0U) ? 1U : ((len + mps - 1U) >> g_bulk_mps_shift);
 
@@ -463,16 +538,30 @@ static int dwc2_bulk_in_dma(const void *dma_buf, uint32_t len) {
     uint32_t ctl = rd32(DWC2_DIEPCTL(BULK_IN_EP));
     ctl &= ~(DEPCTL_STALL | DEPCTL_EPDIS | DEPCTL_SNAK);
     wr32(DWC2_DIEPCTL(BULK_IN_EP), ctl | DEPCTL_EPENA | DEPCTL_CNAK);
+    return 0;
+}
 
-    volatile uint32_t timeout = USB_POLL_TIMEOUT;
-    while (((rd32(DWC2_DIEPINT(BULK_IN_EP)) & DIEPINT_XFERCOMPL) == 0U) && --timeout) {
-        usb_poll_ep0();
+/* 1 = transfer complete, 0 = still pending. */
+static int dwc2_bulk_in_poll(void) {
+    usb_poll_ep0();
+    if ((rd32(DWC2_DIEPINT(BULK_IN_EP)) & DIEPINT_XFERCOMPL) != 0U) {
+        wr32(DWC2_DIEPINT(BULK_IN_EP), 0xFFFFFFFFU);
+        return 1;
     }
-    wr32(DWC2_DIEPINT(BULK_IN_EP), 0xFFFFFFFFU);
+    return 0;
+}
+
+static int dwc2_bulk_in_dma(const void *dma_buf, uint32_t len) {
+    if (dwc2_bulk_in_start(dma_buf, len) != 0) {
+        return -1;
+    }
+    volatile uint32_t timeout = USB_POLL_TIMEOUT;
+    while (dwc2_bulk_in_poll() == 0 && --timeout) {
+    }
     return (timeout == 0U) ? -1 : 0;
 }
 
-static int dwc2_bulk_out_dma(void *dma_buf, uint32_t len) {
+static int dwc2_bulk_out_start(void *dma_buf, uint32_t len) {
     uint32_t mps = g_bulk_mps;
     uint32_t pktcnt = (len == 0U) ? 1U : ((len + mps - 1U) >> g_bulk_mps_shift);
 
@@ -484,12 +573,26 @@ static int dwc2_bulk_out_dma(void *dma_buf, uint32_t len) {
     uint32_t ctl = rd32(DWC2_DOEPCTL(BULK_OUT_EP));
     ctl &= ~(DEPCTL_STALL | DEPCTL_EPDIS | DEPCTL_SNAK);
     wr32(DWC2_DOEPCTL(BULK_OUT_EP), ctl | DEPCTL_EPENA | DEPCTL_CNAK);
+    return 0;
+}
 
-    volatile uint32_t timeout = USB_POLL_TIMEOUT;
-    while (((rd32(DWC2_DOEPINT(BULK_OUT_EP)) & DOEPINT_XFERCOMPL) == 0U) && --timeout) {
-        usb_poll_ep0();
+/* 1 = transfer complete, 0 = still pending. */
+static int dwc2_bulk_out_poll(void) {
+    usb_poll_ep0();
+    if ((rd32(DWC2_DOEPINT(BULK_OUT_EP)) & DOEPINT_XFERCOMPL) != 0U) {
+        wr32(DWC2_DOEPINT(BULK_OUT_EP), 0xFFFFFFFFU);
+        return 1;
     }
-    wr32(DWC2_DOEPINT(BULK_OUT_EP), 0xFFFFFFFFU);
+    return 0;
+}
+
+static int dwc2_bulk_out_dma(void *dma_buf, uint32_t len) {
+    if (dwc2_bulk_out_start(dma_buf, len) != 0) {
+        return -1;
+    }
+    volatile uint32_t timeout = USB_POLL_TIMEOUT;
+    while (dwc2_bulk_out_poll() == 0 && --timeout) {
+    }
     return (timeout == 0U) ? -1 : 0;
 }
 
@@ -555,6 +658,43 @@ int usb_recv(void *buf, uint32_t len) {
         offset += chunk;
     }
     return 0;
+}
+
+/* --- Async single-chunk transfers for OFLS v4 streaming (ping-pong) --- */
+
+/* Program one bulk-IN DMA chunk and return immediately. The buffer must be
+ * DMA-direct (4-byte aligned SDRAM/SYSRAM) and len <= USB_DMA_CHUNK_MAX;
+ * the caller overlaps other work and polls usb_send_async_poll(). */
+int usb_send_async_start(const void *buf, uint32_t len) {
+    if (!buf || !is_dma_direct_buf(buf, len) || len > USB_DMA_CHUNK_MAX) {
+        return -1;
+    }
+    return dwc2_bulk_in_start(buf, len);
+}
+
+/* 1 = complete, 0 = pending. */
+int usb_send_async_poll(void) {
+    return dwc2_bulk_in_poll();
+}
+
+int usb_recv_async_start(void *buf, uint32_t len) {
+    if (!buf || !is_dma_direct_buf(buf, len) || len > USB_DMA_CHUNK_MAX) {
+        return -1;
+    }
+    return dwc2_bulk_out_start(buf, len);
+}
+
+/* 1 = complete, 0 = pending. */
+int usb_recv_async_poll(void) {
+    return dwc2_bulk_out_poll();
+}
+
+/* Discard whatever the host has already pushed into the RX FIFO. Used to
+ * resynchronise after a header CRC / session error, where the device does
+ * not consume the announced payload. */
+void usb_flush_rx(void) {
+    dwc2_flush_rx_fifo();
+    wr32(DWC2_DOEPINT(BULK_OUT_EP), 0xFFFFFFFFU);
 }
 
 /* Stage-2 compatibility ABI: synchronous DWC2 transfer + flag clear */
