@@ -628,11 +628,12 @@ int usb_send(const void *buf, uint32_t len) {
         }
         offset += chunk;
     }
-    if ((len & (g_bulk_mps - 1U)) == 0U) {
-        if (dwc2_bulk_in_dma(SRAM_TX_DMA_BUF, 0U) != 0) {
-            return -1;
-        }
-    }
+    /* No trailing ZLP for MPS-multiple lengths: every OFLS v4 payload is
+     * read by the host with an exact byte count, so a ZLP would only be
+     * sent on a future IN token that never comes until the host's next
+     * read -- meanwhile the host's next header write waits for this CPU
+     * to reach the OUT receive again. That deadlocks the session after
+     * the first MPS-multiple payload (e.g. a 128 KiB NAND_READ_AT). */
     return 0;
 }
 
