@@ -75,13 +75,32 @@ static void crc_table_init(void) {
     s_crc_ready = 1;
 }
 
-static uint32_t crc32_update_raw(uint32_t state, const void *data, size_t len) {
+/* Advance two CRC32 states over the same bytes in a single pass: the
+ * per-page state (fresh 0xFFFFFFFF per page, for the NAND_WRITE_AT page
+ * trailers) and the running whole-stream state. Word-at-a-time main loop
+ * (page stride is a multiple of 4 in every use) with a byte tail; the
+ * result is identical to running crc32() per page plus a byte-wise
+ * incremental pass, at one load per byte instead of two. */
+static void crc32_pair_update(uint32_t page_state, uint32_t total_state,
+                              const uint8_t *p, size_t len,
+                              uint32_t *page_out, uint32_t *total_out) {
     crc_table_init();
-    const uint8_t *p = (const uint8_t *)data;
-    for (size_t i = 0U; i < len; i++) {
-        state = s_crc_table[(state ^ p[i]) & 0xFFU] ^ (state >> 8);
+    size_t i = 0U;
+    while (i + 4U <= len) {
+        for (uint32_t k = 0U; k < 4U; k++) {
+            uint32_t b = p[i + k];
+            page_state = s_crc_table[(page_state ^ b) & 0xFFU] ^ (page_state >> 8);
+            total_state = s_crc_table[(total_state ^ b) & 0xFFU] ^ (total_state >> 8);
+        }
+        i += 4U;
     }
-    return state;
+    while (i < len) {
+        uint32_t b = p[i++];
+        page_state = s_crc_table[(page_state ^ b) & 0xFFU] ^ (page_state >> 8);
+        total_state = s_crc_table[(total_state ^ b) & 0xFFU] ^ (total_state >> 8);
+    }
+    *page_out = page_state;
+    *total_out = total_state;
 }
 
 /* Division by the raw stride (2112) without libgcc 64-bit helpers:
@@ -1060,8 +1079,11 @@ static void handle_write_at(ofls4_req_t *req) {
             return;
         }
         uint8_t *data = bufs[cur];
-        uint32_t calc = crc32(data, stride);
-        crc_state = crc32_update_raw(crc_state, data, stride);
+        uint32_t page_state = 0xFFFFFFFFU;
+        uint32_t new_total = crc_state;
+        crc32_pair_update(page_state, crc_state, data, stride, &page_state, &new_total);
+        crc_state = new_total;
+        uint32_t calc = ~page_state;
         uint32_t host_crc = rdle32(data + stride);
         if (calc != host_crc) {
             /* Drain the rest of the stream, then report. */
