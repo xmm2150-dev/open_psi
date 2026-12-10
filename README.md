@@ -28,7 +28,7 @@ make clean
 - `ofls4.c` — OFLS v4 command server (flashing + dumps + jobs in one handler; the old `ofls.c`/`dump.c` split and the unpublished v3 draft are replaced — v2 remains in git history). `agent.h` — v4 wire definitions (frames, caps, statuses, commands). `main_ram.c` dispatches solely on the `OFL4` magic; anything else is dropped after an RX flush. `usb.c` additionally exposes single-chunk async DMA (`usb_send/recv_async_start/poll`) used by the ping-pong `NAND_WRITE_AT` stream, plus `usb_flush_rx()` for header/session resync.
 - `crc32.c`, `saferead.S` — batched-write CRC32 and abort-tolerant word reads for MMIO scans; `oimg.h` — 64-byte OIMG header definition.
 
-Current sizes: `open_psi_packed.bin` **3 256 B** (512-byte BSR header + 2 744-byte payload; hardware-verified), `open_psi_ram.bin` **30 516 B** (OFLS v4; host-tested via the mock transport, **hardware verification still pending** — do not mistake it for the v2 hardware-verified build). The flash image contains no path that can program or erase the NAND.
+Current sizes: `open_psi_packed.bin` **3 256 B** (512-byte BSR header + 2 744-byte payload; hardware-verified), `open_psi_ram.bin` **30 416 B** (OFLS v4; host-tested via the mock transport, **hardware verification still pending** — do not mistake it for the v2 hardware-verified build). The flash image contains no path that can program or erase the NAND.
 
 ## RAM variant: unified Stage-1 + Stage-2
 `open_psi_ram.bin` is uploaded by the Boot ROM command `0x30` to `0x00080000` and immediately acts as the complete agent (no SDRAM Stage-2 upload):
