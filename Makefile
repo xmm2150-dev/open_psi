@@ -15,10 +15,12 @@ else
 ARCH_FLAGS := -mcpu=arm1176jzf-s -march=armv6zk
 endif
 CPUFLAGS  := $(ARCH_FLAGS) -marm -mfloat-abi=soft
-CFLAGS    := $(CPUFLAGS) -O2 -Wall -Wextra -ffreestanding -fno-builtin -nostdlib -fno-stack-protector -ffunction-sections -fdata-sections -Isrc
-ASFLAGS   := $(CPUFLAGS)
-LDFLAGS_FLASH := -T linker.ld -nostdlib --gc-sections
-LDFLAGS_RAM   := -T linker_ram.ld -nostdlib --gc-sections
+CFLAGS    := $(CPUFLAGS) -O2 -Wall -Wextra -ffreestanding -fno-builtin -nostdlib -fno-stack-protector -ffunction-sections -fdata-sections -Isrc -MMD -MP
+ASFLAGS   := $(CPUFLAGS) -MMD -MP
+# The image is a single RWX SRAM segment by design (it executes and stores
+# writable data in SYSRAM), so silence the generic binutils RWX warning.
+LDFLAGS_FLASH := -T linker.ld -nostdlib --gc-sections --no-warn-rwx-segments
+LDFLAGS_RAM   := -T linker_ram.ld -nostdlib --gc-sections --no-warn-rwx-segments
 
 BUILD_DIR := build
 
@@ -66,5 +68,8 @@ dis-ram: $(BUILD_DIR)/open_psi_ram.elf
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+DEPS := $(wildcard $(BUILD_DIR)/*.d)
+-include $(DEPS)
 
 .PHONY: all ram clean dis dis-ram

@@ -1,6 +1,5 @@
 /*
  * start_ram.S - Entry point for open_psi_ram (USB Boot ROM 0x30 -> 0x00080000)
- * Also provides Stage-2 USB ABI compatibility shims at 0x00081D54, 0x000831E8, 0x00083234.
  */
 
     .section .text.boot, "ax"

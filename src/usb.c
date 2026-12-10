@@ -6,7 +6,6 @@
  *  - Warm handover from Boot ROM USB session (058b:0041, EP 0x02 OUT / EP 0x83 IN)
  *  - Cold PHY + DWC2 reset & full EP0 enumeration (Device/Config/CDC-ACM/Strings)
  *  - Direct DMA Bulk IN/OUT transfers with write-buffer drain & ZLP handling
- *  - Compatibility shim for Stage-2 agents (0x00081D54 / 0x000831E8 / 0x00083234)
  */
 
 #include "usb.h"
@@ -95,10 +94,6 @@
 static uint32_t g_bulk_mps = 64U;
 static uint32_t g_bulk_mps_shift = 6U;
 static volatile uint32_t g_configured = 0U;
-
-/* Stage-2 compatibility descriptor structure (matches open_flasher / ram_dumper usb.c) */
-volatile uint32_t g_psi_desc[32];
-volatile uint32_t *g_psi_desc_ptr = g_psi_desc;
 
 /* Standard USB descriptors for 058b:0041 (Infineon CDC/Bulk) */
 static const uint8_t s_dev_desc[18] = {
@@ -235,6 +230,27 @@ static void ep0_status_out(void) {
     wr32(DWC2_DOEPINT(0U), 0xFFFFFFFFU);
 }
 
+/* Arm EP0 OUT for one DATA stage of up to len bytes and wait for it.
+ * Returns the number of bytes actually received (DOEPTSIZ holds the
+ * remaining transfer size after completion). */
+static uint32_t ep0_recv_data(uint8_t *dst, uint32_t len) {
+    wr32(DWC2_DOEPINT(0U), 0xFFFFFFFFU);
+    wr32(DWC2_DOEPTSIZ(0U), (1U << 19) | (len & 0x7FFFFU));
+    wr32(DWC2_DOEPDMA(0U), (uint32_t)(uintptr_t)dst);
+    cp15_drain_write_buffer();
+    uint32_t ctl = rd32(DWC2_DOEPCTL(0U)) & ~(DEPCTL_STALL | DEPCTL_SNAK | 0x3U);
+    wr32(DWC2_DOEPCTL(0U), ctl | DEPCTL_EPENA | DEPCTL_CNAK);
+
+    volatile uint32_t t = 5000000U;
+    while (((rd32(DWC2_DOEPINT(0U)) & DOEPINT_XFERCOMPL) == 0U) && --t) {}
+    wr32(DWC2_DOEPINT(0U), 0xFFFFFFFFU);
+    if (t == 0U) {
+        return 0U;
+    }
+    uint32_t remaining = rd32(DWC2_DOEPTSIZ(0U)) & 0x7FFFFU;
+    return (remaining <= len) ? (len - remaining) : 0U;
+}
+
 static void ep0_send_data(const void *buf, uint32_t len) {
     if (len > 0U && buf != EP0_DATA_BUF) {
         safe_memcpy(EP0_DATA_BUF, buf, len);
@@ -295,13 +311,24 @@ static void ep0_handle_setup(void) {
             ep0_send_data(EP0_DATA_BUF, (wLen < 2U) ? wLen : 2U);
             ep0_status_out();
         } else {
-            ep0_send_data(0, 0U);
+            /* Unsupported standard request: STALL is the spec-correct
+             * answer (a ZLP here makes strict hosts hang or misdetect). */
+            wr32(DWC2_DIEPCTL(0U), rd32(DWC2_DIEPCTL(0U)) | DEPCTL_STALL);
         }
     } else if ((bmReq & 0x60U) == 0x20U) { /* CDC class requests */
         if (bReq == 0x21U) { /* GET_LINE_CODING */
             ep0_send_data(s_cdc_line_coding, (wLen < 7U) ? wLen : 7U);
             ep0_status_out();
-        } else { /* SET_LINE_CODING (0x20) / SET_CONTROL_LINE_STATE (0x22) */
+        } else if (bReq == 0x20U) { /* SET_LINE_CODING: 7-byte DATA OUT stage */
+            uint32_t got = ep0_recv_data(EP0_DATA_BUF, sizeof(s_cdc_line_coding));
+            if (got > sizeof(s_cdc_line_coding)) {
+                got = sizeof(s_cdc_line_coding);
+            }
+            for (uint32_t i = 0U; i < got; i++) {
+                s_cdc_line_coding[i] = EP0_DATA_BUF[i];
+            }
+            ep0_send_data(0, 0U); /* status stage */
+        } else { /* SET_CONTROL_LINE_STATE (0x22) and others: no data stage */
             ep0_send_data(0, 0U);
         }
     } else {
@@ -512,12 +539,6 @@ static int usb_warm_rearm(void) {
 }
 
 int usb_init(void) {
-    /* Initialize Stage-2 compatibility descriptor */
-    for (uint32_t i = 0U; i < 32U; i++) {
-        g_psi_desc[i] = 0U;
-    }
-    g_psi_desc[2] = 1U;
-
     if (usb_warm_rearm() == 0) {
         return 0;
     }
@@ -685,19 +706,4 @@ void usb_flush_rx(void) {
     wr32(DWC2_DOEPINT(BULK_OUT_EP), 0xFFFFFFFFU);
 }
 
-/* Stage-2 compatibility ABI: synchronous DWC2 transfer + flag clear */
-int psi_abi_recv(uint32_t handle, void *buf, uint32_t len, uint32_t param) {
-    (void)handle;
-    (void)param;
-    int rc = usb_recv(buf, len);
-    g_psi_desc[0x0FU] = 0U;
-    return rc;
-}
 
-int psi_abi_send(uint32_t handle, const void *buf, uint32_t len, uint32_t param) {
-    (void)handle;
-    (void)param;
-    int rc = usb_send(buf, len);
-    g_psi_desc[0x10U] = 0U;
-    return rc;
-}

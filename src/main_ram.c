@@ -3,8 +3,8 @@
  *
  * Loaded directly by Boot ROM (0x30) to 0x00080000, initializes clocks,
  * SDRAM, EBU, and DWC2 USB (0xE2200000), sends the 16-byte OFLS/RESP/PONG
- * readiness beacon on EP 0x83, and serves both OFLS (flashing) and
- * RDMP (memory / Boot ROM / OTP / NAND dump) commands directly over USB.
+ * readiness beacon on EP 0x83, and serves OFLS v4 commands (flashing,
+ * dumps, jobs) directly over USB. There is no separate SDRAM Stage-2.
  */
 
 #include <stdint.h>
@@ -12,6 +12,16 @@
 #include "usb.h"
 #include "onenand.h"
 #include "agent.h"
+
+/* SDRAM diagnostic markers, mirroring the flash variant (main.c):
+ * 0x60070000 = CP15 MIDR stash (host `cpuid` reads it via MEM_READ),
+ * 0x60070004 = 'FAIL' | startup failure code. The same failure code is
+ * mirrored to the SYSRAM scratch word board.c uses, which stays valid
+ * even when the SDRAM controller itself is the failure (board code 1). */
+#define RAM_SDRAM_MIDR_ADDR   0x60070000U
+#define RAM_SDRAM_FAIL_ADDR   0x60070004U
+#define RAM_SYSRAM_FAIL_ADDR  0x0008E500U /* same scratch as board.c */
+#define RAM_FAIL_MAGIC        0x46414900U /* "FAI\0" + code in low byte */
 
 static int g_onenand_ready = 0;
 
@@ -29,19 +39,34 @@ void agent_invalidate_onenand(void) {
     g_onenand_ready = 0;
 }
 
+static void ram_startup_fail(uint32_t code) {
+    wr32(RAM_SYSRAM_FAIL_ADDR, RAM_FAIL_MAGIC | code);
+    if (g_board_error != 1U) {
+        /* SDRAM controller is up (or the failure is not in it): the SDRAM
+         * marker is safe to touch and is what a memory dump shows first. */
+        wr32(RAM_SDRAM_FAIL_ADDR, RAM_FAIL_MAGIC | code);
+    }
+    for (;;) {}
+}
+
 void psi_ram_main(void) {
     board_init_early();
     board_init_clocks_and_mem();
+
+    if (g_board_error != 0U) {
+        ram_startup_fail(0xB0U | g_board_error);
+    }
+
     install_abort_handler(0xFFFF0000U);
 
     /* Stash CP15 MIDR (Main ID) into SDRAM for the host-side `openifwd cpuid`
-     * command, which reads it over USB with the RDMP READ command. */
+     * command, which reads it over USB with OFLS v4 MEM_READ. */
     uint32_t midr;
     __asm__ volatile ("mrc p15, 0, %0, c0, c0, 0" : "=r" (midr));
-    *(volatile uint32_t *)0x60070000U = midr;
+    *(volatile uint32_t *)(uintptr_t)RAM_SDRAM_MIDR_ADDR = midr;
 
     if (usb_init() != 0) {
-        for (;;) {}
+        ram_startup_fail(0x10U);
     }
 
     /* Send 16-byte readiness beacon ('RESP', status=0, version, 'PONG').
@@ -59,7 +84,7 @@ void psi_ram_main(void) {
         }
     }
     if (!beacon_ok) {
-        for (;;) {}
+        ram_startup_fail(0x11U);
     }
 
     /* OFLS v4 only: 32-byte frames dispatched on the magic word. Anything

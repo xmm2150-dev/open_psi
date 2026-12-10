@@ -4,6 +4,20 @@
 #include "board.h"
 #include "onenand.h"
 
+/* Failure scratch word in SYSRAM: sits in the free gap above the FIQ stack
+ * top (0x0008E408, see start.S/start_ram.S) and below the DWC2 TX bounce
+ * buffer (0x0008E600). Usable before SDRAM exists, unlike the SDRAM
+ * diagnostic markers used by the callers. Value: 'BORD' | failure code. */
+#define BOARD_FAIL_MARKER_ADDR 0x0008E500U
+#define BOARD_FAIL_MAGIC       0x424F4140U /* "BOA\0" + code in low nibble */
+
+volatile uint32_t g_board_error = 0U;
+
+static void board_fail(uint32_t code) {
+    g_board_error = code;
+    wr32(BOARD_FAIL_MARKER_ADDR, BOARD_FAIL_MAGIC | code);
+}
+
 static inline void cp15_c9_c2_0(uint32_t val) {
     __asm__ volatile ("mcr p15, 0, %0, c9, c2, 0" : : "r" (val) : "memory");
 }
@@ -96,7 +110,12 @@ static void sdram_init(void) {
 
     wr32(SCU_BASE + 0x44U, rd32(SCU_BASE + 0x44U) | 2U);
     wr32(SCU_BASE + 0x44U, rd32(SCU_BASE + 0x44U) | 0x10U);
-    while ((rd32(SCU_BASE + 0x44U) & 0x200U) == 0U) {}
+    uint32_t wait = 10000000U;
+    while ((rd32(SCU_BASE + 0x44U) & 0x200U) == 0U && --wait != 0U) {}
+    if (wait == 0U) {
+        board_fail(1U); /* SDRAM controller never became ready */
+        return;
+    }
     wr32(SCU_BASE + 0x44U, rd32(SCU_BASE + 0x44U) & ~0x10U);
 }
 
@@ -135,12 +154,20 @@ static void ebu_init(void) {
 #ifndef PSI_RAM
 /* FUN_00081A64 & FUN_00081AAC: 0xE4500000 timer sync */
 static void timer_init_wait(void) {
+    uint32_t wait = 10000000U;
     if (rd32(TIMER0_REG) != 0x100U) {
         wr32(TIMER0_REG, 0x100U);
-        while ((rd32(TIMER0_REG) & 2U) != 0U) {}
+        while ((rd32(TIMER0_REG) & 2U) != 0U && --wait != 0U) {}
+        if (wait == 0U) {
+            board_fail(2U); /* timer sync never completed */
+            return;
+        }
     }
     wr32(TIMER0_REG, 3U);
-    while ((rd32(TIMER0_REG) & 2U) == 0U) {}
+    while ((rd32(TIMER0_REG) & 2U) == 0U && --wait != 0U) {}
+    if (wait == 0U) {
+        board_fail(2U);
+    }
 }
 #endif
 
@@ -157,6 +184,7 @@ void board_init_early(void) {
 
     uint32_t strap = rd32(SCU_BASE + 0x718U) & 3U;
     if (strap == 1U || strap == 3U) {
+        board_fail(3U); /* unsupported strap configuration: refuse to run */
         for (;;) {}
     }
 

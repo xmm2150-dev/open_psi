@@ -116,7 +116,10 @@ int onenand_read_page(uint32_t block, uint32_t page, uint8_t *data, uint32_t len
         return onenand_read_page_raw(block, page, data, 0);
     }
 
-    uint8_t buf[ONENAND_PAGE_SIZE];
+    /* Static, not on the stack: the agent is single-threaded and callers
+     * pass len == ONENAND_PAGE_SIZE today (this branch is for partial
+     * reads), but a 2 KiB stack frame here is an unnecessary hazard. */
+    static uint8_t buf[ONENAND_PAGE_SIZE];
     int rc = onenand_read_page_raw(block, page, buf, 0);
     if (rc == 0 || rc == -4) {
         for (uint32_t i = 0; i < len; i++) {

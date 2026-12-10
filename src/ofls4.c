@@ -71,49 +71,9 @@ static uint8_t s_page[ONENAND_PAGE_SIZE + 4U] __attribute__((aligned(4)));
 static uint8_t s_raw[ONENAND_RAW_PAGE_SIZE + 4U] __attribute__((aligned(4)));
 static uint8_t s_spare[ONENAND_SPARE_SIZE] __attribute__((aligned(4)));
 
-/* Incremental CRC32 (state = un-finalised internal value). */
-static uint32_t s_crc_table[256];
-static int s_crc_ready = 0;
-
-static void crc_table_init(void) {
-    if (s_crc_ready) return;
-    for (uint32_t i = 0U; i < 256U; i++) {
-        uint32_t c = i;
-        for (int j = 0; j < 8; j++) {
-            c = (c & 1U) ? ((c >> 1) ^ 0xEDB88320U) : (c >> 1);
-        }
-        s_crc_table[i] = c;
-    }
-    s_crc_ready = 1;
-}
-
-/* Advance two CRC32 states over the same bytes in a single pass: the
- * per-page state (fresh 0xFFFFFFFF per page, for the NAND_WRITE_AT page
- * trailers) and the running whole-stream state. Word-at-a-time main loop
- * (page stride is a multiple of 4 in every use) with a byte tail; the
- * result is identical to running crc32() per page plus a byte-wise
- * incremental pass, at one load per byte instead of two. */
-static void crc32_pair_update(uint32_t page_state, uint32_t total_state,
-                              const uint8_t *p, size_t len,
-                              uint32_t *page_out, uint32_t *total_out) {
-    crc_table_init();
-    size_t i = 0U;
-    while (i + 4U <= len) {
-        for (uint32_t k = 0U; k < 4U; k++) {
-            uint32_t b = p[i + k];
-            page_state = s_crc_table[(page_state ^ b) & 0xFFU] ^ (page_state >> 8);
-            total_state = s_crc_table[(total_state ^ b) & 0xFFU] ^ (total_state >> 8);
-        }
-        i += 4U;
-    }
-    while (i < len) {
-        uint32_t b = p[i++];
-        page_state = s_crc_table[(page_state ^ b) & 0xFFU] ^ (page_state >> 8);
-        total_state = s_crc_table[(total_state ^ b) & 0xFFU] ^ (total_state >> 8);
-    }
-    *page_out = page_state;
-    *total_out = total_state;
-}
+/* CRC32 pair update lives in crc32.c (crc32_pair_update): one shared table
+ * drives crc32(), crc32_update() and the per-page + whole-stream states used
+ * by NAND_WRITE_AT trailers. */
 
 /* Division by the raw stride (2112) without libgcc 64-bit helpers:
  * approximate with /2048 then correct by a bounded number of steps. */
@@ -922,7 +882,7 @@ static void handle_ram_write(ofls4_req_t *req) {
         send_resp(req, OFLS4_ERR_SEQ_CONFLICT, 0U, 0U, target, calc);
         return;
     }
-    byte_copy((void *)target, BATCH_BUF, len);
+    byte_copy((void *)(uintptr_t)target, BATCH_BUF, len);
     send_resp(req, OFLS4_OK, OFLS4_RESP_DONE, len, target, calc);
     idem_store(req, calc, OFLS4_OK, OFLS4_RESP_DONE, len, target, calc, 0U, 0U, NULL);
 }
@@ -939,7 +899,7 @@ static void handle_ram_exec(ofls4_req_t *req) {
     }
     DWC2_DCTL |= 2U;
     board_prepare_stage2_jump();
-    void (*entry_fn)(void) = (void (*)(void))entry;
+    void (*entry_fn)(void) = (void (*)(void))(uintptr_t)entry;
     entry_fn();
     for (;;) {
     }
@@ -1220,7 +1180,7 @@ static void handle_mem_write(ofls4_req_t *req) {
         send_resp(req, OFLS4_ERR_SEQ_CONFLICT, 0U, 0U, target, calc);
         return;
     }
-    byte_copy((void *)target, BATCH_BUF, len);
+    byte_copy((void *)(uintptr_t)target, BATCH_BUF, len);
     send_resp(req, OFLS4_OK, OFLS4_RESP_DONE, len, target + len, calc);
     idem_store(req, calc, OFLS4_OK, OFLS4_RESP_DONE, len, target + len, calc, 0U, 0U, NULL);
 }

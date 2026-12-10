@@ -65,7 +65,8 @@ static int read_nand_stream(uint32_t start_block, uint32_t start_page,
 }
 
 static int try_load_oimg(uint32_t *out_entry) {
-    uint8_t page0[ONENAND_PAGE_SIZE];
+    /* Static: keeps a 2 KiB page off the small flash-variant stacks. */
+    static uint8_t page0[ONENAND_PAGE_SIZE];
     int rc = onenand_read_page(OIMG_START_BLOCK, 0U, page0, ONENAND_PAGE_SIZE);
     if (rc != 0 && rc != -4) {
         return -1;
@@ -128,6 +129,16 @@ static int load_stage2_slb(void) {
 void psi_main(void) {
     board_init_early();
     board_init_clocks_and_mem();
+
+    if (g_board_error != 0U) {
+        /* SDRAM may itself be the failure (code 1): only touch the SDRAM
+         * marker when the controller came up. The SYSRAM marker word and
+         * g_board_error carry the code in every case. */
+        if (g_board_error != 1U) {
+            wr32(PSI_MARKER_ADDR, PSI_MARKER_FAIL);
+        }
+        for (;;) {}
+    }
 
     wr32(PSI_MARKER_ADDR, PSI_MARKER_CPSI);
 

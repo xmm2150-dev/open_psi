@@ -15,5 +15,8 @@ SECTIONS
     . = ALIGN(4);
     __image_end__ = .;
     .bss (NOLOAD) : { . = ALIGN(4); __bss_start__ = .; *(.bss*); *(COMMON); . = ALIGN(4); __bss_end__ = .; } > SRAM
+    /* Stacks are reserved at fixed SYSRAM addresses in start.S (lowest is
+     * the IRQ stack top at 0x0008D108); .bss must never grow into them. */
+    ASSERT(__bss_end__ < 0x0008D108, "flash .bss collides with SYSRAM stack reservations (see start.S)")
     /DISCARD/ : { *(.comment) *(.note*) *(.ARM.attributes) }
 }

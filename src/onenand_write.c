@@ -50,12 +50,17 @@ int onenand_init(void) {
     onenand_write16(ONENAND_REG_SYS_CFG1, cfg);
 
     /* 5. Unlock all blocks globally (UNLOCK_ALL 0x0027) */
-    onenand_unlock_all();
+    if (onenand_unlock_all() != 0) {
+        return -3;
+    }
 
     return 0;
 }
 
 int onenand_unlock_block(uint32_t block) {
+    if (block >= ONENAND_TOTAL_BLOCKS)
+        return -1;
+
     if (ONENAND_IS_PROTECTED_BLOCK(block))
         return -ERR_NVRAM_PROTECTED;
 
@@ -248,7 +253,8 @@ int onenand_write_page(uint32_t block, uint32_t page, const uint8_t *data, uint3
         return onenand_write_page_raw(block, page, data, 0);
     }
 
-    uint8_t buf[ONENAND_PAGE_SIZE];
+    /* Static, not on the stack (see onenand_read_page). */
+    static uint8_t buf[ONENAND_PAGE_SIZE];
     uint32_t copy_len = (len > ONENAND_PAGE_SIZE) ? ONENAND_PAGE_SIZE : len;
     for (uint32_t i = 0; i < copy_len; i++) {
         buf[i] = data[i];

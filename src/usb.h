@@ -17,8 +17,4 @@ void usb_poll_ep0(void);
 /* Discard pending RX FIFO data (resync after header/session errors). */
 void usb_flush_rx(void);
 
-/* Compatibility ABI for Stage-2 agents (open_flasher / ram_dumper) */
-int psi_abi_recv(uint32_t handle, void *buf, uint32_t len, uint32_t param);
-int psi_abi_send(uint32_t handle, const void *buf, uint32_t len, uint32_t param);
-
 #endif

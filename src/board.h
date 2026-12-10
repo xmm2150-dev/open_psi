@@ -9,15 +9,15 @@
 #define EBU_BASE            0xE8000000U
 
 static inline uint32_t rd32(uint32_t addr) {
-    return *(volatile uint32_t *)addr;
+    return *(volatile uint32_t *)(uintptr_t)addr;
 }
 
 static inline void wr32(uint32_t addr, uint32_t val) {
-    *(volatile uint32_t *)addr = val;
+    *(volatile uint32_t *)(uintptr_t)addr = val;
 }
 
 static inline void wr16(uint32_t addr, uint16_t val) {
-    *(volatile uint16_t *)addr = val;
+    *(volatile uint16_t *)(uintptr_t)addr = val;
 }
 
 static inline uint32_t cp15_read_c1(void) {
@@ -39,6 +39,12 @@ static inline void cp15_inval_icache(void) {
     uint32_t zero = 0U;
     __asm__ volatile ("mcr p15, 0, %0, c7, c5, 0" : : "r" (zero) : "memory");
 }
+
+/* Board bring-up failure code (0 = ok): 1 = SDRAM controller ready timeout,
+ * 2 = timer sync timeout, 3 = unsupported SCU strap configuration. The code
+ * is also mirrored to a SYSRAM scratch word (see board.c) so a failure
+ * before SDRAM exists is still diagnosable. */
+extern volatile uint32_t g_board_error;
 
 void board_init_early(void);
 void board_init_clocks_and_mem(void);

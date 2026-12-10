@@ -164,7 +164,7 @@ typedef struct __attribute__((packed)) {
 #define MAGIC_PONG              0x474E4F50U /* 'PONG' */
 
 /* DWC2 soft-disconnect (real DWC2 base is 0xE2200000, DCTL is +0x804) */
-#define DWC2_DCTL               (*(volatile uint32_t *)0xE2200804U)
+#define DWC2_DCTL               (*(volatile uint32_t *)(uintptr_t)0xE2200804U)
 
 /* Lazily initialize the OneNAND controller (shared by all commands). */
 int agent_ensure_onenand(void);
