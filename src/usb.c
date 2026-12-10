@@ -273,6 +273,7 @@ static void ep0_handle_setup(void) {
     uint8_t bmReq = s[0];
     uint8_t bReq  = s[1];
     uint16_t wVal = (uint16_t)s[2] | ((uint16_t)s[3] << 8);
+    uint16_t wIdx = (uint16_t)s[4] | ((uint16_t)s[5] << 8);
     uint16_t wLen = (uint16_t)s[6] | ((uint16_t)s[7] << 8);
 
     if ((bmReq & 0x60U) == 0x00U) {
@@ -310,6 +311,21 @@ static void ep0_handle_setup(void) {
             EP0_DATA_BUF[1] = 0U;
             ep0_send_data(EP0_DATA_BUF, (wLen < 2U) ? wLen : 2U);
             ep0_status_out();
+        } else if (bReq == 0x01U) { /* CLEAR_FEATURE */
+            /* EP0 halt state is cleared by ep0_arm_setup() below and the
+             * device has no per-feature state to clear, so this is a
+             * harmless no-op the host may legitimately send mid-enumeration. */
+            ep0_send_data(0, 0U);
+        } else if (bReq == 0x0AU) { /* GET_INTERFACE */
+            EP0_DATA_BUF[0] = 0U; /* the only altsetting on every interface */
+            ep0_send_data(EP0_DATA_BUF, (wLen < 1U) ? wLen : 1U);
+            ep0_status_out();
+        } else if (bReq == 0x0BU) { /* SET_INTERFACE */
+            if (wVal == 0U && wIdx <= 1U) {
+                ep0_send_data(0, 0U);
+            } else {
+                wr32(DWC2_DIEPCTL(0U), rd32(DWC2_DIEPCTL(0U)) | DEPCTL_STALL);
+            }
         } else {
             /* Unsupported standard request: STALL is the spec-correct
              * answer (a ZLP here makes strict hosts hang or misdetect). */

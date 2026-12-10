@@ -7,15 +7,25 @@
 /* Failure scratch word in SYSRAM: sits in the free gap above the FIQ stack
  * top (0x0008E408, see start.S/start_ram.S) and below the DWC2 TX bounce
  * buffer (0x0008E600). Usable before SDRAM exists, unlike the SDRAM
- * diagnostic markers used by the callers. Value: 'BORD' | failure code. */
+ * diagnostic markers used by the callers. Stored value is the ASCII magic
+ * 'BORD' plus the failure code, so the word reads BORE (1 = SDRAM ready
+ * timeout), BORF (2 = timer sync timeout) or BORG (3 = SCU strap) in a
+ * dump. g_board_error itself holds the plain numeric code. */
 #define BOARD_FAIL_MARKER_ADDR 0x0008E500U
-#define BOARD_FAIL_MAGIC       0x424F4140U /* "BOA\0" + code in low nibble */
+#define BOARD_FAIL_MAGIC       0x424F5244U /* 'BORD' */
 
 volatile uint32_t g_board_error = 0U;
 
 static void board_fail(uint32_t code) {
+    /* First failure wins. In particular an SDRAM timeout (code 1) must not
+     * be overwritten by a later timer timeout (code 2): the callers skip
+     * the SDRAM marker precisely when g_board_error == 1, because the
+     * controller is dead in that case. */
+    if (g_board_error != 0U) {
+        return;
+    }
     g_board_error = code;
-    wr32(BOARD_FAIL_MARKER_ADDR, BOARD_FAIL_MAGIC | code);
+    wr32(BOARD_FAIL_MARKER_ADDR, BOARD_FAIL_MAGIC + code);
 }
 
 static inline void cp15_c9_c2_0(uint32_t val) {
