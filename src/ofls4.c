@@ -512,7 +512,7 @@ static void handle_hello(ofls4_req_t *req) {
     info.features = OFLS4_CAP_HDR_CRC32 | OFLS4_CAP_SEQ | OFLS4_CAP_IDEMPOTENT |
                     OFLS4_CAP_BATCH | OFLS4_CAP_STREAM_AT | OFLS4_CAP_VERIFY |
                     OFLS4_CAP_SPARSE | OFLS4_CAP_JOBS | OFLS4_CAP_STATS |
-                    OFLS4_CAP_MEM | OFLS4_CAP_OTP;
+                    OFLS4_CAP_MEM | OFLS4_CAP_OTP | OFLS4_CAP_MMIO_WRITE;
     info.max_batch_pages = OFLS4_MAX_BATCH_PAGES;
     info.max_payload = MAX_PAYLOAD_RAW;
     info.header_size = OFLS4_HDR_SIZE;
@@ -1510,6 +1510,54 @@ static void handle_job_continue(ofls4_req_t *req) {
     }
 }
 
+/* Dev-only MMIO poke: write 4..64 bytes (word multiples) into the
+ * peripheral window 0xE0000000..0xEFFFFFFF. Needed to bring up timer/ICU/
+ * LCD hardware during OS development (MEM_WRITE deliberately refuses
+ * MMIO). Payload CRC is verified before any register is touched, and
+ * the write is idempotency-cached like other destructive commands. */
+static void handle_mmio_write(ofls4_req_t *req) {
+    uint32_t addr = req->addr;
+    uint32_t len = req->arg1;
+    if (len == 0U || len > 64U || (len & 3U) != 0U || (addr & 3U) != 0U) {
+        if (len <= 4096U) {
+            (void)drain_discard(len + 4U);
+        } else {
+            usb_flush_rx();
+        }
+        send_resp(req, OFLS4_ERR_ARG, 0U, 0U, addr, 0U);
+        return;
+    }
+    uint32_t calc = 0U;
+    int rc = recv_with_trailer(BATCH_BUF, len, &calc);
+    if (rc < 0) {
+        send_resp(req, OFLS4_ERR_USB, 0U, 0U, addr, 0U);
+        return;
+    }
+    if (addr < 0xE0000000U || addr >= 0xF0000000U || len > (0xF0000000U - addr)) {
+        send_resp(req, OFLS4_ERR_ARG, 0U, 0U, addr, calc);
+        return;
+    }
+    if (rc == 1) {
+        send_resp(req, OFLS4_ERR_CRC, 0U, 0U, addr, calc);
+        return;
+    }
+    idem_t hit;
+    int lk = idem_lookup(req, calc, &hit);
+    if (lk == 1) {
+        send_cached(req, &hit);
+        return;
+    }
+    if (lk == 2) {
+        send_resp(req, OFLS4_ERR_SEQ_CONFLICT, 0U, 0U, addr, calc);
+        return;
+    }
+    for (uint32_t i = 0U; i < len; i += 4U) {
+        wr32(addr + i, rdle32(BATCH_BUF + i));
+    }
+    send_resp(req, OFLS4_OK, OFLS4_RESP_DONE, len, addr + len, calc);
+    idem_store(req, calc, OFLS4_OK, OFLS4_RESP_DONE, len, addr + len, calc, 0U, 0U, NULL);
+}
+
 static void handle_flash_id(ofls4_req_t *req) {
     int init_err = agent_ensure_onenand();
     uint16_t mfr = 0U;
@@ -1557,6 +1605,7 @@ void ofls4_handle(ofls4_req_t *req) {
         case OFLS4_CMD_NAND_WRITE_AT:  handle_write_at(req); break;
         case OFLS4_CMD_MEM_READ:       handle_mem_read(req); break;
         case OFLS4_CMD_MEM_WRITE:      handle_mem_write(req); break;
+        case OFLS4_CMD_MMIO_WRITE:     handle_mmio_write(req); break;
         case OFLS4_CMD_VERIFY_PAGES:   handle_verify_pages(req); break;
         case OFLS4_CMD_GET_STATS:      handle_get_stats(req); break;
         case OFLS4_CMD_OTP_READ:       handle_otp_read(req); break;

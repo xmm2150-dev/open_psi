@@ -43,6 +43,7 @@
 #define OFLS4_CAP_MEM           (1U << 9)  /* MEM_READ/MEM_WRITE (ex-RDMP) */
 #define OFLS4_CAP_OTP           (1U << 10) /* OTP_READ */
 #define OFLS4_CAP_ASYNC_STREAM  (1U << 11) /* reserved (async ping-pong removed) */
+#define OFLS4_CAP_MMIO_WRITE    (1U << 12) /* MMIO_WRITE command (dev pokes) */
 
 /* Request flags. */
 #define OFLS4_FLAG_CONFIRM      (1U << 0)  /* TEST_ECC destructive consent */
@@ -99,6 +100,7 @@
 #define OFLS4_CMD_JOB_STATUS       0x19U
 #define OFLS4_CMD_JOB_CONTINUE     0x1AU
 #define OFLS4_CMD_JOB_CANCEL       0x1BU
+#define OFLS4_CMD_MMIO_WRITE       0x1CU /* dev: write 4..64 B to MMIO 0xE0000000..0xEFFFFFFF */
 
 /* Job types (JOB_START arg0 low 16 bits; high 16 bits = start_page for VERIFY). */
 #define OFLS4_JOB_ERASE            1U
