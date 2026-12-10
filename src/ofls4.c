@@ -408,6 +408,7 @@ typedef struct {
     uint32_t cur_page;
     uint32_t mismatch_count;
     uint32_t err_status;
+    uint32_t last_slice; /* pages in the last executed VERIFY slice (retry drain/cache) */
 } job_t;
 
 static job_t s_job;
@@ -427,6 +428,7 @@ static void job_reset(void) {
     s_job.cur_page = 0U;
     s_job.mismatch_count = 0U;
     s_job.err_status = 0U;
+    s_job.last_slice = 0U;
 }
 
 static void send_job_info(void) {
@@ -531,9 +533,12 @@ static void handle_hello(ofls4_req_t *req) {
         if (s_session_counter == 0U) {
             s_session_counter = 1U;
         }
-        /* Mix in the hardware timer so a rebooted agent does not reissue
-         * the same low session ids (stale-host frames must not collide). */
-        s_session = rd32(TIMER0_REG) ^ (s_session_counter * 0x9E3779B9U);
+        /* Mix in the DWC2 SOF frame number (DSTS[21:8], free-running from
+         * host SOFs) so a rebooted agent does not reissue the same session
+         * ids (stale-host frames must not collide). TIMER0_REG is a
+         * control/status register, not a running timer -- do not use it. */
+        s_session = ((rd32(0xE2200808U) >> 8) & 0x3FFFU) ^
+                    (s_session_counter * 0x9E3779B9U);
         if (s_session == 0U) {
             s_session = 1U;
         }
@@ -547,7 +552,7 @@ static void handle_hello(ofls4_req_t *req) {
     info.features = OFLS4_CAP_HDR_CRC32 | OFLS4_CAP_SEQ | OFLS4_CAP_IDEMPOTENT |
                     OFLS4_CAP_BATCH | OFLS4_CAP_STREAM_AT | OFLS4_CAP_VERIFY |
                     OFLS4_CAP_SPARSE | OFLS4_CAP_JOBS | OFLS4_CAP_STATS |
-                    OFLS4_CAP_MEM | OFLS4_CAP_OTP | OFLS4_CAP_ASYNC_STREAM;
+                    OFLS4_CAP_MEM | OFLS4_CAP_OTP;
     info.max_batch_pages = OFLS4_MAX_BATCH_PAGES;
     info.max_payload = MAX_PAYLOAD_RAW;
     info.header_size = OFLS4_HDR_SIZE;
@@ -1047,10 +1052,12 @@ static void handle_write_at(ofls4_req_t *req) {
                     off_rem == 0U && offset <= total_logical &&
                     len <= (total_logical - offset));
     if (!basic_ok) {
-        /* Host announces npages page segments (+1 partial); drain that
-         * claim (chunked through the small scratch buffer) or flush. */
-        uint32_t claim = npages * seg_len + (len_rem != 0U ? seg_len : 0U);
-        if (claim <= 16777216U) {
+        /* Host announces npages page segments (+1 partial). Only drain
+         * when the announced length is in the protocol-valid range:
+         * beyond it the claim arithmetic could overflow and cannot be
+         * trusted, so just flush the RX FIFO. */
+        if (len <= MAX_PAYLOAD_RAW) {
+            uint32_t claim = npages * seg_len + (len_rem != 0U ? seg_len : 0U);
             (void)drain_discard(claim);
         } else {
             usb_flush_rx();
@@ -1465,17 +1472,25 @@ static void handle_job_continue(ofls4_req_t *req) {
         return;
     }
 
-    /* VERIFY job: payload is the expected-CRC list for the next slice. */
-    if (s_job.state != OFLS4_JOBSTATE_RUNNING) {
-        /* Host must not send a slice payload for a finished job; drop
-         * anything already queued and answer without a bitmap payload. */
-        usb_flush_rx();
-        job_respond(req, OFLS4_OK);
-        return;
-    }
+    /* VERIFY job: payload is the expected-CRC list for the next slice.
+     * The payload is drained and the idempotency cache is consulted
+     * BEFORE the state check, so a retry of the final slice (same seq,
+     * job now DONE) replays the cached response + bitmap instead of
+     * being flushed and answered with a bare OK. The slice size for a
+     * retry of a finished job comes from last_slice. */
     {
         uint32_t remaining = s_job.total - s_job.done;
-        uint32_t slice = (remaining > OFLS4_MAX_BATCH_PAGES) ? OFLS4_MAX_BATCH_PAGES : remaining;
+        uint32_t slice = (s_job.state == OFLS4_JOBSTATE_RUNNING)
+            ? ((remaining > OFLS4_MAX_BATCH_PAGES) ? OFLS4_MAX_BATCH_PAGES : remaining)
+            : s_job.last_slice;
+        if (slice == 0U) {
+            usb_flush_rx();
+            job_respond(req, OFLS4_OK);
+            return;
+        }
+        if (s_job.state == OFLS4_JOBSTATE_RUNNING) {
+            s_job.last_slice = slice;
+        }
         uint32_t list_bytes = slice * 4U;
         uint32_t calc = 0U;
         int rc = recv_with_trailer(BATCH_BUF, list_bytes, &calc);
@@ -1496,6 +1511,12 @@ static void handle_job_continue(ofls4_req_t *req) {
         }
         if (lk == 2) {
             send_resp(req, OFLS4_ERR_SEQ_CONFLICT, 0U, s_job.done, s_job.cur_block, s_job.id);
+            return;
+        }
+        if (s_job.state != OFLS4_JOBSTATE_RUNNING) {
+            /* Drained and not a cache replay: a fresh continue on a
+             * finished job carries no new work and no bitmap payload. */
+            job_respond(req, OFLS4_OK);
             return;
         }
         if (agent_ensure_onenand() != 0) {

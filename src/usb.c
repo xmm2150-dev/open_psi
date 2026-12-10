@@ -677,35 +677,6 @@ int usb_recv(void *buf, uint32_t len) {
     return 0;
 }
 
-/* --- Async single-chunk transfers for OFLS v4 streaming (ping-pong) --- */
-
-/* Program one bulk-IN DMA chunk and return immediately. The buffer must be
- * DMA-direct (4-byte aligned SDRAM/SYSRAM) and len <= USB_DMA_CHUNK_MAX;
- * the caller overlaps other work and polls usb_send_async_poll(). */
-int usb_send_async_start(const void *buf, uint32_t len) {
-    if (!buf || !is_dma_direct_buf(buf, len) || len > USB_DMA_CHUNK_MAX) {
-        return -1;
-    }
-    return dwc2_bulk_in_start(buf, len);
-}
-
-/* 1 = complete, 0 = pending. */
-int usb_send_async_poll(void) {
-    return dwc2_bulk_in_poll();
-}
-
-int usb_recv_async_start(void *buf, uint32_t len) {
-    if (!buf || !is_dma_direct_buf(buf, len) || len > USB_DMA_CHUNK_MAX) {
-        return -1;
-    }
-    return dwc2_bulk_out_start(buf, len);
-}
-
-/* 1 = complete, 0 = pending. */
-int usb_recv_async_poll(void) {
-    return dwc2_bulk_out_poll();
-}
-
 /* Discard whatever the host has already pushed into the RX FIFO. Used to
  * resynchronise after a header CRC / session error, where the device does
  * not consume the announced payload. */

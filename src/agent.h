@@ -42,7 +42,7 @@
 #define OFLS4_CAP_STATS         (1U << 8)  /* GET_STATS counters */
 #define OFLS4_CAP_MEM           (1U << 9)  /* MEM_READ/MEM_WRITE (ex-RDMP) */
 #define OFLS4_CAP_OTP           (1U << 10) /* OTP_READ */
-#define OFLS4_CAP_ASYNC_STREAM  (1U << 11) /* ping-pong DMA in *_AT streams */
+#define OFLS4_CAP_ASYNC_STREAM  (1U << 11) /* reserved (async ping-pong removed) */
 
 /* Request flags. */
 #define OFLS4_FLAG_CONFIRM      (1U << 0)  /* TEST_ECC destructive consent */
@@ -67,8 +67,8 @@
 #define OFLS4_ERR_SESSION       10U /* stale/missing session id: re-HELLO */
 #define OFLS4_ERR_SEQ_CONFLICT  11U /* seq reused with different parameters */
 #define OFLS4_ERR_NOT_FOUND     12U /* unknown job id */
-#define OFLS4_ERR_BUSY          13U
-#define OFLS4_ERR_MISMATCH      14U /* VERIFY: data mismatch, no IO error */ /* a job is already running */
+#define OFLS4_ERR_BUSY          13U /* a job is already running */
+#define OFLS4_ERR_MISMATCH      14U /* VERIFY: data mismatch, no IO error */
 #define OFLS4_ERR_NVRAM         0xEE01U
 
 /* Command ids (0x01..0x0F keep their v2 meanings). */
