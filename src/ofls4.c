@@ -29,10 +29,22 @@
 #include "crc32.h"
 #include "board.h"
 
-#define BATCH_BUF_ADDR      0x60100000U
+/* Staging buffers live at the top of SDRAM, outside any plausible kernel
+ * load range (the old 0x60100000 spot sat inside the ram-boot load area and
+ * corrupted images >1 MiB staged through it). Each buffer is 0x22000 bytes:
+ * enough for a full raw batch (135232 B) plus a whole WRITE_AT chunk with
+ * per-page trailers (135424 B) without spilling into the next buffer. */
+#define BATCH_BUF_ADDR      0x63F00000U
 #define BATCH_BUF           ((uint8_t *)BATCH_BUF_ADDR)
-#define BATCH_BUF2_ADDR     (BATCH_BUF_ADDR + 0x21000U) /* 135168 = max raw batch */
+#define BATCH_BUF2_ADDR     (BATCH_BUF_ADDR + 0x22000U)
 #define BATCH_BUF2          ((uint8_t *)BATCH_BUF2_ADDR)
+#define STAGING_END_ADDR    (BATCH_BUF2_ADDR + 0x22000U)
+
+static int staging_overlap(uint32_t target, uint32_t len) {
+    uint32_t end = target + len;
+    if (end < target) return 1; /* wrap */
+    return (target < STAGING_END_ADDR && end > BATCH_BUF_ADDR);
+}
 #define MAX_PAYLOAD_MAIN    (OFLS4_MAX_BATCH_PAGES * ONENAND_PAGE_SIZE)
 #define MAX_PAYLOAD_RAW     (OFLS4_MAX_BATCH_PAGES * ONENAND_RAW_PAGE_SIZE)
 #define ERASE_SLICE_MAX     16U
@@ -227,6 +239,7 @@ typedef struct {
     uint32_t arg0;
     uint32_t arg1;
     uint32_t payload_crc;
+    uint16_t req_flags;
     uint16_t status;
     uint16_t flags;
     uint32_t bytes_done;
@@ -235,6 +248,7 @@ typedef struct {
     uint32_t diag0;
     uint32_t diag1;
     uint64_t res[3];
+    uint32_t job_info[8]; /* JOB_START snapshot for cache replays */
 } idem_t;
 
 static idem_t s_idem[IDEM_SLOTS];
@@ -249,12 +263,14 @@ static void idem_clear_all(void) {
 /* Match by session+seq+cmd. Returns 1 on an exact hit (fields copied to
  * *hit), 2 when the seq was reused with different parameters, else 0. */
 static int idem_lookup(const ofls4_req_t *req, uint32_t payload_crc, idem_t *hit) {
+    int conflict = 0;
     for (uint32_t i = 0U; i < IDEM_SLOTS; i++) {
         const idem_t *e = &s_idem[i];
         if (!e->valid) continue;
-        if (e->session != req->session || e->seq != req->seq || e->cmd != (uint32_t)req->cmd) continue;
-        if (e->addr == req->addr && e->arg0 == req->arg0 && e->arg1 == req->arg1 &&
-            e->payload_crc == payload_crc) {
+        if (e->session != req->session || e->seq != req->seq) continue;
+        if (e->cmd == (uint32_t)req->cmd && e->addr == req->addr &&
+            e->arg0 == req->arg0 && e->arg1 == req->arg1 &&
+            e->payload_crc == payload_crc && e->req_flags == req->flags) {
             if (hit) {
                 hit->valid = e->valid;
                 hit->cmd = e->cmd;
@@ -264,6 +280,7 @@ static int idem_lookup(const ofls4_req_t *req, uint32_t payload_crc, idem_t *hit
                 hit->arg0 = e->arg0;
                 hit->arg1 = e->arg1;
                 hit->payload_crc = e->payload_crc;
+                hit->req_flags = e->req_flags;
                 hit->status = e->status;
                 hit->flags = e->flags;
                 hit->bytes_done = e->bytes_done;
@@ -274,29 +291,15 @@ static int idem_lookup(const ofls4_req_t *req, uint32_t payload_crc, idem_t *hit
                 hit->res[0] = e->res[0];
                 hit->res[1] = e->res[1];
                 hit->res[2] = e->res[2];
+                for (uint32_t k = 0U; k < 8U; k++) {
+                    hit->job_info[k] = e->job_info[k];
+                }
             }
             return 1;
         }
-        return 2;
+        conflict = 1;
     }
-    return 0;
-}
-
-/* Pre-payload lookup for streaming writes: match without payload_crc yet.
- * Returns the matching entry index or -1; *conflict set on param mismatch. */
-static int idem_lookup_pre(const ofls4_req_t *req, int *conflict) {
-    *conflict = 0;
-    for (uint32_t i = 0U; i < IDEM_SLOTS; i++) {
-        const idem_t *e = &s_idem[i];
-        if (!e->valid) continue;
-        if (e->session != req->session || e->seq != req->seq || e->cmd != (uint32_t)req->cmd) continue;
-        if (e->addr == req->addr && e->arg0 == req->arg0 && e->arg1 == req->arg1) {
-            return (int)i;
-        }
-        *conflict = 1;
-        return -1;
-    }
-    return -1;
+    return conflict ? 2 : 0;
 }
 
 static void idem_store(const ofls4_req_t *req, uint32_t payload_crc, uint16_t status,
@@ -313,6 +316,7 @@ static void idem_store(const ofls4_req_t *req, uint32_t payload_crc, uint16_t st
     e->arg0 = req->arg0;
     e->arg1 = req->arg1;
     e->payload_crc = payload_crc;
+    e->req_flags = req->flags;
     e->status = status;
     e->flags = flags;
     e->bytes_done = bytes_done;
@@ -326,6 +330,18 @@ static void idem_store(const ofls4_req_t *req, uint32_t payload_crc, uint16_t st
         e->res[2] = res[2];
     } else {
         e->res[0] = e->res[1] = e->res[2] = 0U;
+    }
+}
+
+/* Attach a JOB_START info snapshot to the entry idem_store just wrote.
+ * Call immediately after idem_store() for JOB_START so a replayed start
+ * returns the originally created job's info, not the current job's. */
+static void idem_attach_job_info(const uint32_t info[8]) {
+    if (s_idem_next == 0U) return;
+    idem_t *e = &s_idem[(s_idem_next - 1U) % IDEM_SLOTS];
+    if (!e->valid) return;
+    for (uint32_t k = 0U; k < 8U; k++) {
+        e->job_info[k] = info[k];
     }
 }
 
@@ -381,6 +397,7 @@ static uint16_t erase_slice(uint32_t start, uint32_t count, uint32_t *erased_out
 typedef struct {
     int valid;
     uint32_t type;
+    uint32_t raw; /* FLAG_RAW captured at JOB_START (verify jobs) */
     uint32_t state;
     uint32_t id;
     uint32_t start_addr;   /* erase: start block; verify: start block */
@@ -399,6 +416,7 @@ static uint32_t s_job_counter = 0U;
 static void job_reset(void) {
     s_job.valid = 0;
     s_job.type = 0U;
+    s_job.raw = 0U;
     s_job.state = 0U;
     s_job.id = 0U;
     s_job.start_addr = 0U;
@@ -492,8 +510,11 @@ static void send_verify_result(const uint64_t *res) {
 }
 
 static uint16_t verify_status(const uint64_t *res) {
-    if (res[0] != 0U) {
+    if (res[2] != 0U) {
         return OFLS4_ERR_IO;
+    }
+    if (res[0] != 0U) {
+        return OFLS4_ERR_MISMATCH;
     }
     if (res[1] != 0U) {
         return OFLS4_ERR_ECC;
@@ -510,7 +531,12 @@ static void handle_hello(ofls4_req_t *req) {
         if (s_session_counter == 0U) {
             s_session_counter = 1U;
         }
-        s_session = s_session_counter;
+        /* Mix in the hardware timer so a rebooted agent does not reissue
+         * the same low session ids (stale-host frames must not collide). */
+        s_session = rd32(TIMER0_REG) ^ (s_session_counter * 0x9E3779B9U);
+        if (s_session == 0U) {
+            s_session = 1U;
+        }
         job_reset();
         idem_clear_all();
     }
@@ -731,23 +757,31 @@ static void handle_pages_write_sparse(ofls4_req_t *req) {
     uint32_t stride = raw ? ONENAND_RAW_PAGE_SIZE : ONENAND_PAGE_SIZE;
     uint32_t block = req->addr;
     uint32_t start = req->arg0;
-    uint32_t count = req->arg1;
+    /* arg1 packs count (low 16) and present-page count (high 16) so the
+     * whole payload length is known from the header and can be received
+     * in ONE usb_recv: splitting the stream (e.g. an 8-byte bitmap read
+     * followed by the data) loses the remainder of the USB packet that
+     * straddles the split, because DWC2 DMA stops at the programmed
+     * transfer size mid-packet. */
+    uint32_t count = req->arg1 & 0xFFFFU;
+    uint32_t present = (req->arg1 >> 16) & 0xFFFFU;
 
-    /* Stream layout: [u64 page bitmap][present pages][CRC32 trailer]. */
-    if (usb_recv(BATCH_BUF, 8U) != 0) {
+    if (present > OFLS4_MAX_BATCH_PAGES) {
+        usb_flush_rx();
+        send_resp(req, OFLS4_ERR_ARG, 0U, 0U, 0U, 0U);
+        return;
+    }
+    uint32_t data_bytes = present * stride;
+    uint32_t total = 8U + data_bytes + 4U;
+    if (usb_recv(BATCH_BUF, total) != 0) {
         send_resp(req, OFLS4_ERR_USB, 0U, 0U, 0U, 0U);
         return;
     }
     uint64_t bitmap = (uint64_t)rdle32(BATCH_BUF) | ((uint64_t)rdle32(BATCH_BUF + 4) << 32);
-    uint32_t present = popcount64(bitmap);
-    uint32_t data_bytes = present * stride;
-    if (usb_recv(BATCH_BUF + 8, data_bytes + 4U) != 0) {
-        send_resp(req, OFLS4_ERR_USB, 0U, 0U, 0U, 0U);
-        return;
-    }
     int range_ok = (count >= 1U && count <= OFLS4_MAX_BATCH_PAGES &&
                     start <= (ONENAND_PAGES_PER_BLOCK - count) &&
-                    block < ONENAND_TOTAL_BLOCKS);
+                    block < ONENAND_TOTAL_BLOCKS &&
+                    popcount64(bitmap) == present);
     if (count < 64U && (bitmap >> count) != 0U) {
         range_ok = 0;
     }
@@ -796,7 +830,6 @@ static void handle_pages_write_sparse(ofls4_req_t *req) {
     send_resp(req, OFLS4_OK, OFLS4_RESP_DONE, data_bytes, prog, calc);
     idem_store(req, calc, OFLS4_OK, OFLS4_RESP_DONE, data_bytes, prog, calc, 0U, 0U, NULL);
 }
-
 static void handle_pages_read(ofls4_req_t *req, int raw) {
     uint32_t stride = raw ? ONENAND_RAW_PAGE_SIZE : ONENAND_PAGE_SIZE;
     uint32_t block = req->addr;
@@ -870,6 +903,10 @@ static void handle_ram_write(ofls4_req_t *req) {
         send_resp(req, OFLS4_ERR_CRC, 0U, 0U, target, calc);
         return;
     }
+    if (staging_overlap(target, len)) {
+        send_resp(req, OFLS4_ERR_ARG, 0U, 0U, target, calc);
+        return;
+    }
     idem_t hit;
     int lk = idem_lookup(req, calc, &hit);
     if (lk == 1) {
@@ -917,14 +954,27 @@ static void handle_test_ecc(ofls4_req_t *req) {
         return;
     }
     int err = onenand_test_ecc(req->addr, s_spare);
+    /* Map internal test stages to OFLS statuses (raw -err would collide
+     * with unrelated codes: -3 write -> ERR_USB, -5 mismatch -> ERR_ECC...).
+     * Payload (bytes_done=64) is only promised on success. */
     uint16_t st = OFLS4_OK;
-    if (err != 0) {
-        st = (err < 0 && err > -256) ? (uint16_t)(-err) : OFLS4_ERR_IO;
+    switch (err) {
+        case 0:   st = OFLS4_OK; break;
+        case -1:  st = OFLS4_ERR_ARG; break;
+        case -2:  st = OFLS4_ERR_ERASE; break;
+        case -3:  st = OFLS4_ERR_WRITE; break;
+        case -4:  st = OFLS4_ERR_IO; break;
+        case -5:  st = OFLS4_ERR_MISMATCH; break;
+        case -7:  st = OFLS4_ERR_ERASE; break;
+        case -8:  st = OFLS4_ERR_ECC; break;
+        default:  st = OFLS4_ERR_IO; break;
     }
-    uint32_t crc = crc32(s_spare, ONENAND_SPARE_SIZE);
-    send_resp(req, st, OFLS4_RESP_DONE, ONENAND_SPARE_SIZE, req->addr, crc);
     if (st == OFLS4_OK) {
+        uint32_t crc = crc32(s_spare, ONENAND_SPARE_SIZE);
+        send_resp(req, st, OFLS4_RESP_DONE, ONENAND_SPARE_SIZE, req->addr, crc);
         (void)usb_send(s_spare, ONENAND_SPARE_SIZE);
+    } else {
+        send_resp(req, st, OFLS4_RESP_DONE, 0U, req->addr, 0U);
     }
 }
 
@@ -980,20 +1030,6 @@ static void handle_read_at(ofls4_req_t *req) {
     (void)usb_send(BATCH_BUF, len);
 }
 
-/* Async wait with a bounded poll budget, shared by the write stream. */
-static int wait_async(int is_recv) {
-    volatile uint32_t timeout = ASYNC_POLL_TIMEOUT;
-    for (;;) {
-        int done = is_recv ? usb_recv_async_poll() : usb_send_async_poll();
-        if (done) {
-            return 0;
-        }
-        if (--timeout == 0U) {
-            return -1;
-        }
-    }
-}
-
 static void handle_write_at(ofls4_req_t *req) {
     int raw = (req->flags & OFLS4_FLAG_RAW) != 0U;
     uint32_t stride = raw ? ONENAND_RAW_PAGE_SIZE : ONENAND_PAGE_SIZE;
@@ -1011,12 +1047,10 @@ static void handle_write_at(ofls4_req_t *req) {
                     off_rem == 0U && offset <= total_logical &&
                     len <= (total_logical - offset));
     if (!basic_ok) {
-        /* Host announces npages * seg_len bytes; drain what fits the claim. */
-        if (len <= MAX_PAYLOAD_RAW) {
-            uint32_t claim = npages * seg_len;
-            if (len_rem != 0U) {
-                claim += seg_len;
-            }
+        /* Host announces npages page segments (+1 partial); drain that
+         * claim (chunked through the small scratch buffer) or flush. */
+        uint32_t claim = npages * seg_len + (len_rem != 0U ? seg_len : 0U);
+        if (claim <= 16777216U) {
             (void)drain_discard(claim);
         } else {
             usb_flush_rx();
@@ -1029,112 +1063,75 @@ static void handle_write_at(ofls4_req_t *req) {
     uint32_t first_block = gpage0 / ONENAND_PAGES_PER_BLOCK;
     uint32_t last_gpage = gpage0 + npages - 1U;
     uint32_t last_block = last_gpage / ONENAND_PAGES_PER_BLOCK;
-    int protected_hit = 0;
     for (uint32_t b = first_block; b <= last_block; b++) {
         if (ONENAND_IS_PROTECTED_BLOCK(b)) {
-            protected_hit = 1;
-            break;
-        }
-    }
-    if (protected_hit) {
-        (void)drain_discard(npages * seg_len);
-        send_resp(req, OFLS4_ERR_NVRAM, 0U, 0U, offset, 0U);
-        return;
-    }
-
-    /* Idempotency: an exact header match means "receive, verify, skip". */
-    int conflict = 0;
-    int pre_idx = idem_lookup_pre(req, &conflict);
-    int skip_program = (pre_idx >= 0);
-    uint32_t cached_crc = skip_program ? s_idem[pre_idx].payload_crc : 0U;
-    if (conflict) {
-        (void)drain_discard(npages * seg_len);
-        send_resp(req, OFLS4_ERR_SEQ_CONFLICT, 0U, 0U, offset, 0U);
-        return;
-    }
-
-    if (!skip_program && agent_ensure_onenand() != 0) {
-        (void)drain_discard(npages * seg_len);
-        send_resp(req, OFLS4_ERR_NAND_INIT, 0U, 0U, offset, 0U);
-        return;
-    }
-
-    uint8_t *bufs[2];
-    bufs[0] = BATCH_BUF;
-    bufs[1] = BATCH_BUF2;
-    uint32_t crc_state = 0xFFFFFFFFU;
-    uint32_t cur = 0U;
-    /* cur_async: 1 = DMA for bufs[cur] is in flight, 0 = not started yet
-     * (fall back to a synchronous receive at the top of the iteration). */
-    int cur_async = (usb_recv_async_start(bufs[cur], seg_len) == 0) ? 1 : 0;
-
-    for (uint32_t i = 0U; i < npages; i++) {
-        if (cur_async) {
-            if (wait_async(1) != 0) {
-                send_resp(req, OFLS4_ERR_USB, 0U, i * stride, offset + i * stride, 0U);
-                return;
-            }
-        } else if (usb_recv(bufs[cur], seg_len) != 0) {
-            send_resp(req, OFLS4_ERR_USB, 0U, i * stride, offset + i * stride, 0U);
+            (void)drain_discard(npages * seg_len);
+            send_resp(req, OFLS4_ERR_NVRAM, 0U, 0U, offset, 0U);
             return;
         }
-        uint8_t *data = bufs[cur];
+    }
+
+    /* Receive the whole chunk in ONE usb_recv into the staging buffer.
+     * (The previous ping-pong per-page receives split the Bulk OUT stream
+     * at seg_len boundaries that are not MPS multiples: DWC2 DMA stops
+     * at the programmed transfer size mid-packet and the remainder of
+     * that packet is lost, desyncing every following page.) */
+    uint32_t total_wire = len + npages * 4U;
+    if (total_wire > (BATCH_BUF2_ADDR - BATCH_BUF_ADDR)) {
+        (void)drain_discard(total_wire);
+        send_resp(req, OFLS4_ERR_ARG, 0U, 0U, offset, 0U);
+        return;
+    }
+    if (usb_recv(BATCH_BUF, total_wire) != 0) {
+        send_resp(req, OFLS4_ERR_USB, 0U, 0U, offset, 0U);
+        return;
+    }
+
+    /* Validate pass: per-page trailer CRCs + running total (single-pass
+     * dual CRC). Nothing is programmed before the whole chunk checks out,
+     * and an idempotent replay is detected here before programming. */
+    uint32_t crc_state = 0xFFFFFFFFU;
+    for (uint32_t i = 0U; i < npages; i++) {
+        const uint8_t *seg = BATCH_BUF + (size_t)i * seg_len;
         uint32_t page_state = 0xFFFFFFFFU;
         uint32_t new_total = crc_state;
-        crc32_pair_update(page_state, crc_state, data, stride, &page_state, &new_total);
+        crc32_pair_update(page_state, crc_state, seg, stride, &page_state, &new_total);
         crc_state = new_total;
         uint32_t calc = ~page_state;
-        uint32_t host_crc = rdle32(data + stride);
-        if (calc != host_crc) {
-            /* Drain the rest of the stream, then report. */
-            for (uint32_t j = i + 1U; j < npages; j++) {
-                (void)usb_recv(s_page, seg_len);
-            }
+        if (calc != rdle32(seg + stride)) {
             send_resp(req, OFLS4_ERR_CRC, 0U, i * stride, offset + i * stride, calc);
             return;
         }
-        uint32_t next = cur ^ 1U;
-        int have_next = (i + 1U < npages);
-        int next_async = 0;
-        if (have_next) {
-            /* Start receiving the next page before programming this one:
-             * the DMA fills bufs[next] while the NAND programs bufs[cur]. */
-            next_async = (usb_recv_async_start(bufs[next], seg_len) == 0) ? 1 : 0;
-        }
-        if (!skip_program) {
-            uint32_t gp = gpage0 + i;
-            uint32_t block = gp / ONENAND_PAGES_PER_BLOCK;
-            uint32_t page = gp % ONENAND_PAGES_PER_BLOCK;
-            int err = write_page_from(block, page, raw, data);
-            if (err != 0) {
-                /* Consume any in-flight page, then drain the remainder so
-                 * no payload bytes leak into the next frame. */
-                if (have_next) {
-                    uint32_t drain_from = i + 1U;
-                    if (next_async) {
-                        (void)wait_async(1);
-                        drain_from = i + 2U;
-                    }
-                    for (uint32_t j = drain_from; j < npages; j++) {
-                        (void)usb_recv(s_page, seg_len);
-                    }
-                }
-                send_resp(req, OFLS4_ERR_WRITE, 0U, i * stride, offset + i * stride, calc);
-                return;
-            }
-            s_stat_pages_written++;
-        }
-        cur = next;
-        cur_async = next_async;
     }
     uint32_t total_crc = ~crc_state;
-    if (skip_program) {
-        if (total_crc != cached_crc) {
-            send_resp(req, OFLS4_ERR_SEQ_CONFLICT, 0U, 0U, offset, total_crc);
+
+    idem_t hit;
+    int lk = idem_lookup(req, total_crc, &hit);
+    if (lk == 1) {
+        send_cached(req, &hit);
+        return;
+    }
+    if (lk == 2) {
+        send_resp(req, OFLS4_ERR_SEQ_CONFLICT, 0U, 0U, offset, total_crc);
+        return;
+    }
+    if (agent_ensure_onenand() != 0) {
+        send_resp(req, OFLS4_ERR_NAND_INIT, 0U, 0U, offset, total_crc);
+        return;
+    }
+
+    /* Program pass from the staging buffer. */
+    for (uint32_t i = 0U; i < npages; i++) {
+        const uint8_t *seg = BATCH_BUF + (size_t)i * seg_len;
+        uint32_t gp = gpage0 + i;
+        uint32_t block = gp / ONENAND_PAGES_PER_BLOCK;
+        uint32_t page = gp % ONENAND_PAGES_PER_BLOCK;
+        int err = write_page_from(block, page, raw, seg);
+        if (err != 0) {
+            send_resp(req, OFLS4_ERR_WRITE, 0U, i * stride, offset + i * stride, total_crc);
             return;
         }
-        send_cached(req, &s_idem[pre_idx]);
-        return;
+        s_stat_pages_written++;
     }
     send_resp(req, OFLS4_OK, OFLS4_RESP_DONE, len, offset + len, total_crc);
     idem_store(req, total_crc, OFLS4_OK, OFLS4_RESP_DONE, len, offset + len,
@@ -1195,6 +1192,10 @@ static void handle_mem_write(ofls4_req_t *req) {
     int in_sysram = (target >= 0x00080000U && target < 0x000C0000U &&
                      len <= (0x000C0000U - target));
     if (!in_sdram && !in_sysram) {
+        send_resp(req, OFLS4_ERR_ARG, 0U, 0U, target, calc);
+        return;
+    }
+    if (staging_overlap(target, len)) {
         send_resp(req, OFLS4_ERR_ARG, 0U, 0U, target, calc);
         return;
     }
@@ -1312,7 +1313,7 @@ static void handle_job_start(ofls4_req_t *req) {
     int lk = idem_lookup(req, 0U, &hit);
     if (lk == 1) {
         send_cached(req, &hit);
-        send_job_info();
+        (void)usb_send(hit.job_info, sizeof(hit.job_info));
         return;
     }
     if (lk == 2) {
@@ -1339,12 +1340,17 @@ static void handle_job_start(ofls4_req_t *req) {
         send_resp(req, OFLS4_ERR_ARG, 0U, 0U, req->addr, 0U);
         return;
     }
+    if (type == JOB_TYPE_ERASE && range_protected(req->addr, total)) {
+        send_resp(req, OFLS4_ERR_NVRAM, 0U, 0U, req->addr, 0U);
+        return;
+    }
     s_job_counter++;
     if (s_job_counter == 0U) {
         s_job_counter = 1U;
     }
     s_job.valid = 1;
     s_job.type = type;
+    s_job.raw = (req->flags & OFLS4_FLAG_RAW) != 0U ? 1U : 0U;
     s_job.state = OFLS4_JOBSTATE_RUNNING;
     s_job.id = s_job_counter;
     s_job.start_addr = req->addr;
@@ -1359,6 +1365,18 @@ static void handle_job_start(ofls4_req_t *req) {
     job_respond(req, OFLS4_OK);
     send_job_info();
     idem_store(req, 0U, OFLS4_OK, OFLS4_RESP_MORE, 0U, req->addr, s_job.id, 0U, 0U, NULL);
+    {
+        uint32_t snap[8];
+        snap[0] = s_job.id;
+        snap[1] = s_job.state;
+        snap[2] = s_job.done;
+        snap[3] = s_job.total;
+        snap[4] = s_job.cur_block;
+        snap[5] = s_job.cur_page;
+        snap[6] = s_job.mismatch_count;
+        snap[7] = s_job.err_status;
+        idem_attach_job_info(snap);
+    }
 }
 
 static int job_find(ofls4_req_t *req) {
@@ -1388,18 +1406,18 @@ static void handle_job_cancel(ofls4_req_t *req) {
 
 static void handle_job_continue(ofls4_req_t *req) {
     if (!job_find(req)) {
+        /* A verify payload may already be in flight; drop whatever is in
+         * the RX FIFO so the next frame starts aligned. The host must
+         * re-HELLO/re-establish the job after NOT_FOUND. */
+        usb_flush_rx();
         send_resp(req, OFLS4_ERR_NOT_FOUND, 0U, 0U, 0U, 0U);
-        return;
-    }
-    if (s_job.state != OFLS4_JOBSTATE_RUNNING) {
-        job_respond(req, OFLS4_OK);
-        if (s_job.type == JOB_TYPE_ERASE) {
-            send_erase_diag(NULL);
-        }
         return;
     }
 
     if (s_job.type == JOB_TYPE_ERASE) {
+        /* Cache check BEFORE the state check: a lost response for the
+         * final slice must replay from cache (with its diag), not fall
+         * through to the generic OK below. */
         idem_t hit;
         int lk = idem_lookup(req, 0U, &hit);
         if (lk == 1) {
@@ -1409,6 +1427,11 @@ static void handle_job_continue(ofls4_req_t *req) {
         }
         if (lk == 2) {
             send_resp(req, OFLS4_ERR_SEQ_CONFLICT, 0U, s_job.done, s_job.cur_block, s_job.id);
+            send_erase_diag(NULL);
+            return;
+        }
+        if (s_job.state != OFLS4_JOBSTATE_RUNNING) {
+            job_respond(req, OFLS4_OK);
             send_erase_diag(NULL);
             return;
         }
@@ -1443,6 +1466,13 @@ static void handle_job_continue(ofls4_req_t *req) {
     }
 
     /* VERIFY job: payload is the expected-CRC list for the next slice. */
+    if (s_job.state != OFLS4_JOBSTATE_RUNNING) {
+        /* Host must not send a slice payload for a finished job; drop
+         * anything already queued and answer without a bitmap payload. */
+        usb_flush_rx();
+        job_respond(req, OFLS4_OK);
+        return;
+    }
     {
         uint32_t remaining = s_job.total - s_job.done;
         uint32_t slice = (remaining > OFLS4_MAX_BATCH_PAGES) ? OFLS4_MAX_BATCH_PAGES : remaining;
@@ -1475,7 +1505,7 @@ static void handle_job_continue(ofls4_req_t *req) {
         uint64_t res[3];
         uint32_t mis_count = 0U;
         uint32_t gpage0 = s_job.cur_block * ONENAND_PAGES_PER_BLOCK + s_job.cur_page;
-        verify_range(gpage0, slice, BATCH_BUF, 0, &res[0], &res[1], &res[2], &mis_count);
+        verify_range(gpage0, slice, BATCH_BUF, (int)s_job.raw, &res[0], &res[1], &res[2], &mis_count);
         s_job.done += slice;
         s_job.mismatch_count += mis_count;
         uint32_t adv = s_job.cur_page + slice;
@@ -1487,9 +1517,14 @@ static void handle_job_continue(ofls4_req_t *req) {
         }
         uint16_t st = verify_status(res);
         uint16_t flags = (s_job.state == OFLS4_JOBSTATE_DONE) ? OFLS4_RESP_DONE : OFLS4_RESP_MORE;
-        send_resp(req, st, flags, s_job.done, s_job.cur_block, s_job.id);
+        uint8_t res_bytes[24];
+        wrle64(res_bytes, res[0]);
+        wrle64(res_bytes + 8, res[1]);
+        wrle64(res_bytes + 16, res[2]);
+        uint32_t result_crc = crc32(res_bytes, sizeof(res_bytes));
+        send_resp(req, st, flags, s_job.done, s_job.cur_block, result_crc);
         send_verify_result(res);
-        idem_store(req, calc, st, flags, s_job.done, s_job.cur_block, s_job.id,
+        idem_store(req, calc, st, flags, s_job.done, s_job.cur_block, result_crc,
                    mis_count, 0U, res);
     }
 }

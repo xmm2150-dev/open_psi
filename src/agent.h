@@ -67,7 +67,8 @@
 #define OFLS4_ERR_SESSION       10U /* stale/missing session id: re-HELLO */
 #define OFLS4_ERR_SEQ_CONFLICT  11U /* seq reused with different parameters */
 #define OFLS4_ERR_NOT_FOUND     12U /* unknown job id */
-#define OFLS4_ERR_BUSY          13U /* a job is already running */
+#define OFLS4_ERR_BUSY          13U
+#define OFLS4_ERR_MISMATCH      14U /* VERIFY: data mismatch, no IO error */ /* a job is already running */
 #define OFLS4_ERR_NVRAM         0xEE01U
 
 /* Command ids (0x01..0x0F keep their v2 meanings). */

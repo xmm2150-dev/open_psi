@@ -162,14 +162,16 @@ static void safe_memcpy(void *dst, const void *src, uint32_t n) {
 
 static void dwc2_flush_rx_fifo(void) {
     wr32(DWC2_GRSTCTL, rd32(DWC2_GRSTCTL) | GRSTCTL_RXFFLSH);
-    while ((rd32(DWC2_GRSTCTL) & GRSTCTL_RXFFLSH) != 0U) {}
+    uint32_t n = 1000000U;
+    while ((rd32(DWC2_GRSTCTL) & GRSTCTL_RXFFLSH) != 0U && --n != 0U) {}
 }
 
 static void dwc2_flush_tx_fifo(uint32_t fifo_num) {
     uint32_t r = rd32(DWC2_GRSTCTL);
     r = (r & ~(0x1FU << 6)) | ((fifo_num & 0x1FU) << 6) | GRSTCTL_TXFFLSH;
     wr32(DWC2_GRSTCTL, r);
-    while ((rd32(DWC2_GRSTCTL) & GRSTCTL_TXFFLSH) != 0U) {}
+    uint32_t n = 1000000U;
+    while ((rd32(DWC2_GRSTCTL) & GRSTCTL_TXFFLSH) != 0U && --n != 0U) {}
 }
 
 static void dwc2_configure_fifos(void) {
@@ -390,13 +392,21 @@ static int usb_cold_init(void) {
 
     wr32(DWC2_GUSBCFG, rd32(DWC2_GUSBCFG) | (1U << 6)); /* FS PHY before core reset */
     wr32(DWC2_GRSTCTL, rd32(DWC2_GRSTCTL) | GRSTCTL_CSFTRST);
-    while ((rd32(DWC2_GRSTCTL) & GRSTCTL_CSFTRST) != 0U) {}
+    uint32_t dwait = 10000000U;
+    while ((rd32(DWC2_GRSTCTL) & GRSTCTL_CSFTRST) != 0U && --dwait != 0U) {}
+    if (dwait == 0U) return -1;
     wr32(DWC2_GRSTCTL, rd32(DWC2_GRSTCTL) | (1U << 1));
-    while ((rd32(DWC2_GRSTCTL) & (1U << 1)) != 0U) {}
-    while ((rd32(DWC2_GRSTCTL) & GRSTCTL_AHBIDLE) == 0U) {}
+    dwait = 10000000U;
+    while ((rd32(DWC2_GRSTCTL) & (1U << 1)) != 0U && --dwait != 0U) {}
+    if (dwait == 0U) return -1;
+    dwait = 10000000U;
+    while ((rd32(DWC2_GRSTCTL) & GRSTCTL_AHBIDLE) == 0U && --dwait != 0U) {}
+    if (dwait == 0U) return -1;
 
     wr32(DWC2_GRSTCTL, rd32(DWC2_GRSTCTL) | GRSTCTL_RXFFLSH);
-    while ((rd32(DWC2_GRSTCTL) & GRSTCTL_RXFFLSH) != 0U) {}
+    dwait = 10000000U;
+    while ((rd32(DWC2_GRSTCTL) & GRSTCTL_RXFFLSH) != 0U && --dwait != 0U) {}
+    if (dwait == 0U) return -1;
 
     wr32(DWC2_GINTMSK, 0U);
     wr32(DWC2_DAINTMSK, 0U);
@@ -417,10 +427,11 @@ static int usb_cold_init(void) {
 
     g_configured = 0U;
     ep0_arm_setup();
-    while (g_configured == 0U) {
+    dwait = 5000000U;
+    while (g_configured == 0U && --dwait != 0U) {
         usb_poll_ep0();
     }
-    return 0;
+    return (dwait == 0U) ? -1 : 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -541,13 +552,17 @@ static int dwc2_bulk_in_start(const void *dma_buf, uint32_t len) {
     return 0;
 }
 
-/* 1 = transfer complete, 0 = still pending. */
+/* 1 = transfer complete, 0 = still pending. Check DIEPINT before
+ * usb_poll_ep0(), exactly like the original synchronous loop: calling
+ * poll_ep0 first can disrupt a just-started transfer (its ENUMDONE/USBRST
+ * handling reconfigures FIFOs/endpoints), which breaks payloads of a few
+ * packets while short responses survive (verified on hardware). */
 static int dwc2_bulk_in_poll(void) {
-    usb_poll_ep0();
     if ((rd32(DWC2_DIEPINT(BULK_IN_EP)) & DIEPINT_XFERCOMPL) != 0U) {
         wr32(DWC2_DIEPINT(BULK_IN_EP), 0xFFFFFFFFU);
         return 1;
     }
+    usb_poll_ep0();
     return 0;
 }
 
@@ -576,13 +591,14 @@ static int dwc2_bulk_out_start(void *dma_buf, uint32_t len) {
     return 0;
 }
 
-/* 1 = transfer complete, 0 = still pending. */
+/* 1 = transfer complete, 0 = still pending. DIEPINT first, then poll_ep0
+ * (see dwc2_bulk_in_poll). */
 static int dwc2_bulk_out_poll(void) {
-    usb_poll_ep0();
     if ((rd32(DWC2_DOEPINT(BULK_OUT_EP)) & DOEPINT_XFERCOMPL) != 0U) {
         wr32(DWC2_DOEPINT(BULK_OUT_EP), 0xFFFFFFFFU);
         return 1;
     }
+    usb_poll_ep0();
     return 0;
 }
 
