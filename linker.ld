@@ -18,5 +18,10 @@ SECTIONS
     /* Stacks are reserved at fixed SYSRAM addresses in start.S (lowest is
      * the IRQ stack top at 0x0008D108); .bss must never grow into them. */
     ASSERT(__bss_end__ < 0x0008D108, "flash .bss collides with SYSRAM stack reservations (see start.S)")
-    /DISCARD/ : { *(.comment) *(.note*) *(.ARM.attributes) }
+    /* .ARM.attributes is a non-alloc section: it is never copied into the raw
+     * .bin (objcopy -O binary takes SHF_ALLOC sections only), but keeping it
+     * in the ELF lets `objdump -d` / `readelf -A` decode and prove the ISA
+     * (uxth etc.) instead of printing "<UNDEFINED>" for the flash image.
+     * Only non-informative sections are discarded here. */
+    /DISCARD/ : { *(.comment) *(.note*) }
 }

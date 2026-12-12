@@ -81,15 +81,71 @@
 #define BULK_OUT_EP         2U
 #define BULK_IN_EP          3U
 
-#define USB_DMA_CHUNK_MAX   32768U
-#define USB_SRAM_DMA_MAX    2048U
-#define USB_POLL_TIMEOUT    40000000U
+/* ---------------------------------------------------------------------------
+ * Timeouts (B10)
+ *
+ * Every constant below is an *iteration count* of a loop whose body performs
+ * at least one MMIO access, so the elapsed time is dominated by the AHB
+ * access, not by the CPU clock. The PSI CPU clock for this board is not
+ * documented in the repository (and TIMER0 is only initialised by the flash
+ * variant in board.c), so these are deliberately generous *upper* bounds,
+ * not calibrated values: at ~100 MHz with slow MMIO one iteration is >= 10 ns,
+ * so USB_POLL_TIMEOUT alone is at least ~0.4 s and USB_CORE_RESET_TIMEOUT
+ * ~0.1 s. They are grouped here so a single hardware measurement can retune
+ * all of them. A timeout must always end in an error return plus an endpoint
+ * abort - never in an unbounded loop: a wedged DWC2 channel has to be
+ * reported to the host, not turned into a silent hang.
+ * ------------------------------------------------------------------------- */
+#define USB_POLL_TIMEOUT        40000000U /* bulk transfer watchdog */
+#define USB_EP0_TIMEOUT          5000000U /* EP0 data/status stage and cold-enum wait */
+#define USB_FIFO_FLUSH_TIMEOUT   1000000U /* GRSTCTL RX/TX FIFO flush completion */
+#define USB_EP_DISABLE_TIMEOUT     10000U /* DEPINT.EPDISBLD after DEPCTL.EPDIS */
+#define USB_CORE_RESET_TIMEOUT  10000000U /* GRSTCTL.CSFTRST / PHY clock reset / AHB idle */
+
+/* TSIZ.PKTCNT is a 10-bit field (bits 28:19). USB_DMA_CHUNK_MAX is what keeps
+ * every pktcnt computation inside it: with the slowest bulk MPS used here
+ * (64 bytes, full speed) one chunk is 32768/64 = 512 packets. (B18) */
+#define USB_DMA_CHUNK_MAX        32768U /* max bytes per single DWC2 DMA chunk */
+#define USB_TSIZ_PKTCNT_MAX       1023U
+_Static_assert(USB_DMA_CHUNK_MAX / 64U <= USB_TSIZ_PKTCNT_MAX,
+               "USB_DMA_CHUNK_MAX overflows the 10-bit TSIZ.PKTCNT field");
+
+/* (B13) Memory the DWC2 AHB master may DMA to/from:
+ *   - SDRAM staging window 0x60000000..0x63FFFFFF (OFLS BATCH_BUF/BATCH_BUF2),
+ *   - SYSRAM 0x00080000..0x000AFFFF: loaded image, .bss statics, and the
+ *     agent stacks (0x0008D108..0x0009FFF0). DMA from a live stack buffer is
+ *     only safe because the CPU is parked in the polling loop for the whole
+ *     transfer; callers must hand over quiescent storage.
+ * All current OFLS callers pass 4-byte aligned buffers from these windows,
+ * so usb_send/usb_recv take the direct path. The 2 KiB bounce buffers below
+ * are kept *only* as a safety net for a future caller with an unaligned (or
+ * foreign) buffer; g_usb_bounce_transfers makes that path observable.
+ * The bounce buffers themselves live in the SVC stack span (they are above
+ * the FIQ stack top 0x0008E408 and below the SVC stack top 0x0009FFF0), so
+ * deep SVC stack use would clash - one more reason the direct path is the
+ * only one that runs in practice. */
+#define USB_DMA_WINDOW_SDRAM_LO 0x60000000U
+#define USB_DMA_WINDOW_SDRAM_HI 0x64000000U
+#define USB_DMA_WINDOW_SRAM_LO  0x00080000U
+#define USB_DMA_WINDOW_SRAM_HI  0x000B0000U
 
 /* Dedicated 4-byte aligned DMA bounce buffers in SYSRAM (above stack) */
 #define SRAM_TX_DMA_BUF     ((uint8_t *)0x0008E600U)
 #define SRAM_RX_DMA_BUF     ((uint8_t *)0x0008EE00U)
+#define USB_SRAM_DMA_MAX    2048U
 #define EP0_SETUP_BUF       ((uint8_t *)0x0008F600U)
 #define EP0_DATA_BUF        ((uint8_t *)0x0008F640U)
+
+/* Timeout observability (B10): nonzero means the corresponding watchdog fired.
+ * Kept non-static so they show up in a symbol/memory dump of a stuck agent. */
+volatile uint32_t g_usb_ep0_timeouts = 0U;
+volatile uint32_t g_usb_bulk_timeouts = 0U;
+volatile uint32_t g_usb_bounce_transfers = 0U;
+
+/* Source address for zero-length bulk IN (ZLP): DWC2 still latches a DMA
+ * address although nothing is transferred, so use a private aligned word
+ * instead of the old stack-adjacent TX bounce buffer. */
+static uint32_t s_zlp_word;
 
 static uint32_t g_bulk_mps = 64U;
 static uint32_t g_bulk_mps_shift = 6U;
@@ -157,7 +213,7 @@ static void safe_memcpy(void *dst, const void *src, uint32_t n) {
 
 static void dwc2_flush_rx_fifo(void) {
     wr32(DWC2_GRSTCTL, rd32(DWC2_GRSTCTL) | GRSTCTL_RXFFLSH);
-    uint32_t n = 1000000U;
+    uint32_t n = USB_FIFO_FLUSH_TIMEOUT;
     while ((rd32(DWC2_GRSTCTL) & GRSTCTL_RXFFLSH) != 0U && --n != 0U) {}
 }
 
@@ -165,8 +221,51 @@ static void dwc2_flush_tx_fifo(uint32_t fifo_num) {
     uint32_t r = rd32(DWC2_GRSTCTL);
     r = (r & ~(0x1FU << 6)) | ((fifo_num & 0x1FU) << 6) | GRSTCTL_TXFFLSH;
     wr32(DWC2_GRSTCTL, r);
-    uint32_t n = 1000000U;
+    uint32_t n = USB_FIFO_FLUSH_TIMEOUT;
     while ((rd32(DWC2_GRSTCTL) & GRSTCTL_TXFFLSH) != 0U && --n != 0U) {}
+}
+
+/* Poll GRSTCTL until (value & mask) == want. Returns 0 when reached, -1 on
+ * timeout (the iteration count is USB_CORE_RESET_TIMEOUT). */
+static int dwc2_grstctl_wait(uint32_t mask, uint32_t want) {
+    uint32_t n = USB_CORE_RESET_TIMEOUT;
+    while ((rd32(DWC2_GRSTCTL) & mask) != want && --n != 0U) {}
+    return (n == 0U) ? -1 : 0;
+}
+
+/* Disable one DWC2 endpoint and leave it idle (unstalled, NAK cleared).
+ * Datasheet sequence (DWC2 databook, device mode "Endpoint Disable"):
+ *   1. If DEPCTL.EPENA is set, write DEPCTL.EPDIS=1 (keeping the other
+ *      control bits) - the core owns TSIZ/DMA while the endpoint is enabled,
+ *      so the transfer has to be taken down before those registers may be
+ *      reprogrammed again. The disable is not instantaneous: the core
+ *      reports completion through DEPINT.EPDISBLD.
+ *   2. Wait for EPDISBLD (bounded by USB_EP_DISABLE_TIMEOUT).
+ *   3. On success clear EPENA/EPDIS/STALL/SNAK, set CNAK and drop the
+ *      endpoint's pending interrupts.
+ * Returns 0 when the endpoint is disabled (or was already idle) and -1 when
+ * EPDISBLD never arrived; in the failure case EPENA is deliberately left set
+ * so the caller can escalate (FIFO flush, core soft reset) instead of
+ * pretending the endpoint is idle. This is the primitive behind B1/B10. */
+static int dwc2_ep_disable(uint32_t ctl_reg, uint32_t int_reg) {
+    uint32_t ctl = rd32(ctl_reg);
+
+    if ((ctl & DEPCTL_EPENA) != 0U) {
+        wr32(ctl_reg, ctl | DEPCTL_EPDIS);
+        uint32_t n = USB_EP_DISABLE_TIMEOUT;
+        while (n-- != 0U) {
+            if ((rd32(int_reg) & DEPINT_EPDISBLD) != 0U) break;
+        }
+        if ((rd32(int_reg) & DEPINT_EPDISBLD) == 0U) {
+            return -1;
+        }
+    }
+
+    ctl = rd32(ctl_reg);
+    ctl &= ~(DEPCTL_EPENA | DEPCTL_EPDIS | DEPCTL_STALL | DEPCTL_SNAK);
+    wr32(ctl_reg, ctl | DEPCTL_CNAK);
+    wr32(int_reg, 0xFFFFFFFFU);
+    return 0;
 }
 
 static void dwc2_configure_fifos(void) {
@@ -210,6 +309,14 @@ static void dwc2_enable_bulk_eps(int reset_pid) {
 }
 
 static void ep0_arm_setup(void) {
+    /* TSIZ/DMA may only be programmed while the endpoint is disabled
+     * (DWC2 databook). The core auto-disables EP0 OUT when it latches a
+     * SETUP packet, so EPENA set here means a previous stage never
+     * completed: tear that transfer down instead of reprogramming a live
+     * channel (same failure mode as B1 for the bulk endpoints). */
+    if ((rd32(DWC2_DOEPCTL(0U)) & DEPCTL_EPENA) != 0U) {
+        (void)dwc2_ep_disable(DWC2_DOEPCTL(0U), DWC2_DOEPINT(0U));
+    }
     wr32(DWC2_DOEPTSIZ(0U), (1U << 29) | (1U << 19) | 8U);
     wr32(DWC2_DOEPDMA(0U), (uint32_t)EP0_SETUP_BUF);
     cp15_drain_write_buffer();
@@ -217,7 +324,12 @@ static void ep0_arm_setup(void) {
     wr32(DWC2_DOEPCTL(0U), ctl | DEPCTL_EPENA | DEPCTL_CNAK);
 }
 
-static void ep0_status_out(void) {
+/* 0 = status stage completed, -1 = watchdog expired (counter bumped and the
+ * endpoint torn down so the next ep0_arm_setup() starts from a known state). */
+static int ep0_status_out(void) {
+    if ((rd32(DWC2_DOEPCTL(0U)) & DEPCTL_EPENA) != 0U) {
+        (void)dwc2_ep_disable(DWC2_DOEPCTL(0U), DWC2_DOEPINT(0U));
+    }
     wr32(DWC2_DOEPINT(0U), 0xFFFFFFFFU);
     wr32(DWC2_DOEPTSIZ(0U), (1U << 19) | 0U);
     wr32(DWC2_DOEPDMA(0U), (uint32_t)EP0_DATA_BUF);
@@ -225,15 +337,26 @@ static void ep0_status_out(void) {
     uint32_t ctl = rd32(DWC2_DOEPCTL(0U)) & ~(DEPCTL_STALL | DEPCTL_SNAK | 0x3U);
     wr32(DWC2_DOEPCTL(0U), ctl | DEPCTL_EPENA | DEPCTL_CNAK);
 
-    volatile uint32_t t = 5000000U;
-    while (((rd32(DWC2_DOEPINT(0U)) & DOEPINT_XFERCOMPL) == 0U) && --t) {}
+    uint32_t t = USB_EP0_TIMEOUT;
+    while (((rd32(DWC2_DOEPINT(0U)) & DOEPINT_XFERCOMPL) == 0U) && --t != 0U) {}
     wr32(DWC2_DOEPINT(0U), 0xFFFFFFFFU);
+    if (t == 0U) {
+        g_usb_ep0_timeouts++;
+        (void)dwc2_ep_disable(DWC2_DOEPCTL(0U), DWC2_DOEPINT(0U));
+        return -1;
+    }
+    return 0;
 }
 
 /* Arm EP0 OUT for one DATA stage of up to len bytes and wait for it.
- * Returns the number of bytes actually received (DOEPTSIZ holds the
- * remaining transfer size after completion). */
-static uint32_t ep0_recv_data(uint8_t *dst, uint32_t len) {
+ * Returns 0 on completion and stores the number of bytes actually received
+ * (DOEPTSIZ holds the remaining transfer size afterwards) in *got_out;
+ * returns -1 on watchdog expiry (*got_out = 0). */
+static int ep0_recv_data(uint8_t *dst, uint32_t len, uint32_t *got_out) {
+    *got_out = 0U;
+    if ((rd32(DWC2_DOEPCTL(0U)) & DEPCTL_EPENA) != 0U) {
+        (void)dwc2_ep_disable(DWC2_DOEPCTL(0U), DWC2_DOEPINT(0U));
+    }
     wr32(DWC2_DOEPINT(0U), 0xFFFFFFFFU);
     wr32(DWC2_DOEPTSIZ(0U), (1U << 19) | (len & 0x7FFFFU));
     wr32(DWC2_DOEPDMA(0U), (uint32_t)(uintptr_t)dst);
@@ -241,19 +364,26 @@ static uint32_t ep0_recv_data(uint8_t *dst, uint32_t len) {
     uint32_t ctl = rd32(DWC2_DOEPCTL(0U)) & ~(DEPCTL_STALL | DEPCTL_SNAK | 0x3U);
     wr32(DWC2_DOEPCTL(0U), ctl | DEPCTL_EPENA | DEPCTL_CNAK);
 
-    volatile uint32_t t = 5000000U;
-    while (((rd32(DWC2_DOEPINT(0U)) & DOEPINT_XFERCOMPL) == 0U) && --t) {}
+    uint32_t t = USB_EP0_TIMEOUT;
+    while (((rd32(DWC2_DOEPINT(0U)) & DOEPINT_XFERCOMPL) == 0U) && --t != 0U) {}
     wr32(DWC2_DOEPINT(0U), 0xFFFFFFFFU);
     if (t == 0U) {
-        return 0U;
+        g_usb_ep0_timeouts++;
+        (void)dwc2_ep_disable(DWC2_DOEPCTL(0U), DWC2_DOEPINT(0U));
+        return -1;
     }
     uint32_t remaining = rd32(DWC2_DOEPTSIZ(0U)) & 0x7FFFFU;
-    return (remaining <= len) ? (len - remaining) : 0U;
+    *got_out = (remaining <= len) ? (len - remaining) : 0U;
+    return 0;
 }
 
-static void ep0_send_data(const void *buf, uint32_t len) {
+/* 0 = IN data stage completed, -1 = watchdog expired. */
+static int ep0_send_data(const void *buf, uint32_t len) {
     if (len > 0U && buf != EP0_DATA_BUF) {
         safe_memcpy(EP0_DATA_BUF, buf, len);
+    }
+    if ((rd32(DWC2_DIEPCTL(0U)) & DEPCTL_EPENA) != 0U) {
+        (void)dwc2_ep_disable(DWC2_DIEPCTL(0U), DWC2_DIEPINT(0U));
     }
     uint32_t pktcnt = (len == 0U) ? 1U : ((len + 63U) / 64U);
     wr32(DWC2_DIEPINT(0U), 0xFFFFFFFFU);
@@ -263,9 +393,15 @@ static void ep0_send_data(const void *buf, uint32_t len) {
     uint32_t ctl = rd32(DWC2_DIEPCTL(0U)) & ~(DEPCTL_STALL | DEPCTL_SNAK | DEPCTL_EPDIS | 0x3U);
     wr32(DWC2_DIEPCTL(0U), ctl | DEPCTL_EPENA | DEPCTL_CNAK);
 
-    volatile uint32_t t = 5000000U;
-    while (((rd32(DWC2_DIEPINT(0U)) & DIEPINT_XFERCOMPL) == 0U) && --t) {}
+    uint32_t t = USB_EP0_TIMEOUT;
+    while (((rd32(DWC2_DIEPINT(0U)) & DIEPINT_XFERCOMPL) == 0U) && --t != 0U) {}
     wr32(DWC2_DIEPINT(0U), 0xFFFFFFFFU);
+    if (t == 0U) {
+        g_usb_ep0_timeouts++;
+        (void)dwc2_ep_disable(DWC2_DIEPCTL(0U), DWC2_DIEPINT(0U));
+        return -1;
+    }
+    return 0;
 }
 
 static void ep0_handle_setup(void) {
@@ -279,12 +415,12 @@ static void ep0_handle_setup(void) {
     if ((bmReq & 0x60U) == 0x00U) {
         if (bReq == 0x05U) { /* SET_ADDRESS */
             wr32(DWC2_DCFG, (rd32(DWC2_DCFG) & ~DCFG_DEVADDR_MASK) | (((uint32_t)wVal & 0x7FU) << 4));
-            ep0_send_data(0, 0U);
+            (void)ep0_send_data(0, 0U);
         } else if (bReq == 0x09U) { /* SET_CONFIGURATION */
             dwc2_configure_fifos();
             dwc2_enable_bulk_eps(1);
             g_configured = (wVal != 0U) ? 1U : 0U;
-            ep0_send_data(0, 0U);
+            (void)ep0_send_data(0, 0U);
         } else if (bReq == 0x06U) { /* GET_DESCRIPTOR */
             uint8_t dtype = (uint8_t)(wVal >> 8);
             uint8_t didx  = (uint8_t)(wVal & 0xFFU);
@@ -301,28 +437,34 @@ static void ep0_handle_setup(void) {
             }
             if (ptr != 0) {
                 if (dlen > wLen) dlen = wLen;
-                ep0_send_data(ptr, dlen);
-                ep0_status_out();
+                /* Only run the status stage when the IN data stage actually
+                 * completed; on a timeout the ep0_send_data() error path has
+                 * already torn EP0 down (B10). */
+                if (ep0_send_data(ptr, dlen) == 0) {
+                    (void)ep0_status_out();
+                }
             } else {
                 wr32(DWC2_DIEPCTL(0U), rd32(DWC2_DIEPCTL(0U)) | DEPCTL_STALL);
             }
         } else if (bReq == 0x00U) { /* GET_STATUS */
             EP0_DATA_BUF[0] = 0U;
             EP0_DATA_BUF[1] = 0U;
-            ep0_send_data(EP0_DATA_BUF, (wLen < 2U) ? wLen : 2U);
-            ep0_status_out();
+            if (ep0_send_data(EP0_DATA_BUF, (wLen < 2U) ? wLen : 2U) == 0) {
+                (void)ep0_status_out();
+            }
         } else if (bReq == 0x01U) { /* CLEAR_FEATURE */
             /* EP0 halt state is cleared by ep0_arm_setup() below and the
              * device has no per-feature state to clear, so this is a
              * harmless no-op the host may legitimately send mid-enumeration. */
-            ep0_send_data(0, 0U);
+            (void)ep0_send_data(0, 0U);
         } else if (bReq == 0x0AU) { /* GET_INTERFACE */
             EP0_DATA_BUF[0] = 0U; /* the only altsetting on every interface */
-            ep0_send_data(EP0_DATA_BUF, (wLen < 1U) ? wLen : 1U);
-            ep0_status_out();
+            if (ep0_send_data(EP0_DATA_BUF, (wLen < 1U) ? wLen : 1U) == 0) {
+                (void)ep0_status_out();
+            }
         } else if (bReq == 0x0BU) { /* SET_INTERFACE */
             if (wVal == 0U && wIdx <= 1U) {
-                ep0_send_data(0, 0U);
+                (void)ep0_send_data(0, 0U);
             } else {
                 wr32(DWC2_DIEPCTL(0U), rd32(DWC2_DIEPCTL(0U)) | DEPCTL_STALL);
             }
@@ -333,19 +475,26 @@ static void ep0_handle_setup(void) {
         }
     } else if ((bmReq & 0x60U) == 0x20U) { /* CDC class requests */
         if (bReq == 0x21U) { /* GET_LINE_CODING */
-            ep0_send_data(s_cdc_line_coding, (wLen < 7U) ? wLen : 7U);
-            ep0_status_out();
+            if (ep0_send_data(s_cdc_line_coding, (wLen < 7U) ? wLen : 7U) == 0) {
+                (void)ep0_status_out();
+            }
         } else if (bReq == 0x20U) { /* SET_LINE_CODING: 7-byte DATA OUT stage */
-            uint32_t got = ep0_recv_data(EP0_DATA_BUF, sizeof(s_cdc_line_coding));
-            if (got > sizeof(s_cdc_line_coding)) {
-                got = sizeof(s_cdc_line_coding);
+            uint32_t got = 0U;
+            if (ep0_recv_data(EP0_DATA_BUF, sizeof(s_cdc_line_coding), &got) != 0) {
+                /* Watchdog expired: STALL so the host aborts this request
+                 * instead of waiting for a status stage we cannot complete. */
+                wr32(DWC2_DIEPCTL(0U), rd32(DWC2_DIEPCTL(0U)) | DEPCTL_STALL);
+            } else {
+                if (got > sizeof(s_cdc_line_coding)) {
+                    got = sizeof(s_cdc_line_coding);
+                }
+                for (uint32_t i = 0U; i < got; i++) {
+                    s_cdc_line_coding[i] = EP0_DATA_BUF[i];
+                }
+                (void)ep0_send_data(0, 0U); /* status stage */
             }
-            for (uint32_t i = 0U; i < got; i++) {
-                s_cdc_line_coding[i] = EP0_DATA_BUF[i];
-            }
-            ep0_send_data(0, 0U); /* status stage */
         } else { /* SET_CONTROL_LINE_STATE (0x22) and others: no data stage */
-            ep0_send_data(0, 0U);
+            (void)ep0_send_data(0, 0U);
         }
     } else {
         wr32(DWC2_DIEPCTL(0U), rd32(DWC2_DIEPCTL(0U)) | DEPCTL_STALL);
@@ -421,36 +570,52 @@ static int usb_phy_init(void) {
     for (volatile uint32_t i = 0U; i < 100000U; i++) {}
 
     wr32(USB_PHY_BASE + 0x10U, 0x00000625U);
-    int rc = ((rd32(USB_PHY_BASE + 0x144U) & 1U) == 0U) ? 0 : -1;
+    /* Poll PHY status bit instead of a single sample (verified in open_os dwc2.c:
+     * an immediate single read after writing +0x10 is marginal and can miss
+     * settlement or stay 1 when the ROM already powered the PHY). */
+    int rc = -1;
+    for (uint32_t i = 0U; i < 1000000U; i++) {
+        if ((rd32(USB_PHY_BASE + 0x144U) & 1U) == 0U) {
+            rc = 0;
+            break;
+        }
+    }
 
     wr32(SCU_BASE + 0x900U, v | 8U);
     return rc;
 }
 
-static int usb_cold_init(void) {
-    if (usb_phy_init() != 0) {
-        return -1;
-    }
-    usb_pmu_afe_phy_power();
+/* Core soft reset (GRSTCTL.CSFTRST + AHB idle + RX FIFO flush) - the last
+ * resort of the bulk abort path and the first step of the cold path.
+ * Returns 0 when the core reached the idle state, -1 on a watchdog expiry. */
+static int dwc2_core_soft_reset(void) {
+    wr32(DWC2_GRSTCTL, rd32(DWC2_GRSTCTL) | GRSTCTL_CSFTRST);
+    if (dwc2_grstctl_wait(GRSTCTL_CSFTRST, 0U) != 0) return -1;
+    if (dwc2_grstctl_wait(GRSTCTL_AHBIDLE, GRSTCTL_AHBIDLE) != 0) return -1;
+    wr32(DWC2_GRSTCTL, rd32(DWC2_GRSTCTL) | GRSTCTL_RXFFLSH);
+    if (dwc2_grstctl_wait(GRSTCTL_RXFFLSH, 0U) != 0) return -1;
+    return 0;
+}
 
+/* Cold reset sequence: FS PHY select, core soft reset, PHY clock reset,
+ * wait for AHB idle and flush the RX FIFO (bounded by USB_CORE_RESET_TIMEOUT). */
+static int dwc2_core_hard_reset(void) {
     wr32(DWC2_GUSBCFG, rd32(DWC2_GUSBCFG) | (1U << 6)); /* FS PHY before core reset */
     wr32(DWC2_GRSTCTL, rd32(DWC2_GRSTCTL) | GRSTCTL_CSFTRST);
-    uint32_t dwait = 10000000U;
-    while ((rd32(DWC2_GRSTCTL) & GRSTCTL_CSFTRST) != 0U && --dwait != 0U) {}
-    if (dwait == 0U) return -1;
-    wr32(DWC2_GRSTCTL, rd32(DWC2_GRSTCTL) | (1U << 1));
-    dwait = 10000000U;
-    while ((rd32(DWC2_GRSTCTL) & (1U << 1)) != 0U && --dwait != 0U) {}
-    if (dwait == 0U) return -1;
-    dwait = 10000000U;
-    while ((rd32(DWC2_GRSTCTL) & GRSTCTL_AHBIDLE) == 0U && --dwait != 0U) {}
-    if (dwait == 0U) return -1;
-
+    if (dwc2_grstctl_wait(GRSTCTL_CSFTRST, 0U) != 0) return -1;
+    wr32(DWC2_GRSTCTL, rd32(DWC2_GRSTCTL) | (1U << 1)); /* PHY clock reset */
+    if (dwc2_grstctl_wait(1U << 1, 0U) != 0) return -1;
+    if (dwc2_grstctl_wait(GRSTCTL_AHBIDLE, GRSTCTL_AHBIDLE) != 0) return -1;
     wr32(DWC2_GRSTCTL, rd32(DWC2_GRSTCTL) | GRSTCTL_RXFFLSH);
-    dwait = 10000000U;
-    while ((rd32(DWC2_GRSTCTL) & GRSTCTL_RXFFLSH) != 0U && --dwait != 0U) {}
-    if (dwait == 0U) return -1;
+    if (dwc2_grstctl_wait(GRSTCTL_RXFFLSH, 0U) != 0) return -1;
+    return 0;
+}
 
+/* Program the device side after a core reset: mask interrupts, force device
+ * mode, partition the FIFOs, configure the FS PHY/DCFG, connect and arm EP0
+ * for SETUP. Register values are the ones verified live on this board
+ * (GUSBCFG=0x2447, DCFG DevSpd=3 + NZStsOUTHShk). */
+static void dwc2_program_device(void) {
     wr32(DWC2_GINTMSK, 0U);
     wr32(DWC2_DAINTMSK, 0U);
     wr32(DWC2_GUSBCFG, rd32(DWC2_GUSBCFG) | (1U << 30)); /* ForceDevMode */
@@ -467,10 +632,23 @@ static int usb_cold_init(void) {
     dwc2_configure_fifos();
     wr32(DWC2_GINTSTS, 0xFFFFFFFFU);
     wr32(DWC2_DCTL, rd32(DWC2_DCTL) & ~DCTL_SFTDISCON); /* Connect */
+    ep0_arm_setup();
+}
+
+static int usb_cold_init(void) {
+    /* Best-effort PHY pulse: in Boot ROM handover the PHY is already powered
+     * and +0x144 bit 0 may stay 1; never bail out before resetting/reconnecting
+     * DWC2 (verified in open_os dwc2.c). */
+    (void)usb_phy_init();
+    usb_pmu_afe_phy_power();
+
+    if (dwc2_core_hard_reset() != 0) {
+        return -1;
+    }
+    dwc2_program_device();
 
     g_configured = 0U;
-    ep0_arm_setup();
-    dwait = 5000000U;
+    uint32_t dwait = USB_EP0_TIMEOUT; /* budget for the host to configure us */
     while (g_configured == 0U && --dwait != 0U) {
         usb_poll_ep0();
     }
@@ -511,20 +689,18 @@ static void dwc2_clear_pending_irqs(void) {
     }
 }
 
-/* Disable one endpoint (if enabled) and leave it unstalled with NAK cleared. */
+/* Disable one endpoint (if enabled) and leave it unstalled with NAK cleared.
+ * On Boot ROM warm handover, OUT endpoints are armed on a quiescent USB bus,
+ * so EPDISBLD does not arrive without an OUT token / SGOUTNAK; match the
+ * hardware-verified handover sequence by clearing EPENA/EPDIS/STALL/SNAK
+ * afterwards instead of aborting the warm session into cold re-init. */
 static void dwc2_ep_force_idle(uint32_t ctl_reg, uint32_t int_reg) {
-    uint32_t ctl = rd32(ctl_reg);
-    if ((ctl & DEPCTL_EPENA) != 0U) {
-        wr32(ctl_reg, ctl | DEPCTL_EPDIS);
-        for (uint32_t i = 0U; i < 10000U; i++) {
-            if ((rd32(int_reg) & DEPINT_EPDISBLD_BIT) != 0U) break;
-        }
+    if (dwc2_ep_disable(ctl_reg, int_reg) != 0) {
+        uint32_t ctl = rd32(ctl_reg);
+        ctl &= ~(DEPCTL_EPENA | DEPCTL_EPDIS | DEPCTL_STALL | DEPCTL_SNAK);
+        wr32(ctl_reg, ctl | DEPCTL_CNAK);
+        wr32(int_reg, 0xFFFFFFFFU);
     }
-    ctl = rd32(ctl_reg);
-    ctl &= ~(DEPCTL_EPENA | DEPCTL_EPDIS | DEPCTL_STALL | DEPCTL_SNAK);
-    ctl |= DEPCTL_CNAK;
-    wr32(ctl_reg, ctl);
-    wr32(int_reg, 0xFFFFFFFFU);
 }
 
 static int usb_warm_rearm(void) {
@@ -570,13 +746,76 @@ int usb_recover_cold(void) {
     return usb_cold_init();
 }
 
+/* ---------------------------------------------------------------------------
+ * Bulk transfer teardown (B1/B10).
+ *
+ * A bulk transfer that hits USB_POLL_TIMEOUT used to return -1 while leaving
+ * DEPCTL.EPENA set. The next dwc2_bulk_*_start() then reprogrammed DOEPTSIZ/
+ * DOEPDMA (DIEPTSIZ/DIEPDMA) on an *enabled* endpoint - undefined per the
+ * DWC2 databook - which leaves the channel latched to the previous buffer:
+ * the new payload is handed to the old DMA address and the transfer never
+ * completes. The order below removes that state:
+ *
+ *   1. DEPCTL.EPDIS=1, wait for DEPINT.EPDISBLD (dwc2_ep_disable). The core
+ *      finishes the disable at the next transfer/SOF boundary, so this is a
+ *      bounded wait, not an assumption.
+ *   2. If EPDISBLD never arrives, flush the endpoint FIFO (TXFLSH for the IN
+ *      endpoint, RXFLSH for OUT) to drop the stranded payload and retry the
+ *      disable once.
+ *   3. Still wedged -> GRSTCTL.CSFTRST (core soft reset) and reprogram the
+ *      device side. That resets FIFOs, endpoint state and DCFG.DevAddr, so
+ *      the host has to re-enumerate; g_configured returns to 0 and the next
+ *      SET_CONFIGURATION re-enables the bulk endpoints. This is a last
+ *      resort: without it a wedged channel stays wedged forever, but it does
+ *      cost the running OFLS session.
+ *
+ * In every case the endpoint is left disabled/unarmed, which is the
+ * invariant dwc2_bulk_*_start() also checks before programming TSIZ/DMA.
+ * ------------------------------------------------------------------------- */
+static void dwc2_bulk_abort(int is_in) {
+    uint32_t ctl_reg = is_in ? DWC2_DIEPCTL(BULK_IN_EP) : DWC2_DOEPCTL(BULK_OUT_EP);
+    uint32_t int_reg = is_in ? DWC2_DIEPINT(BULK_IN_EP) : DWC2_DOEPINT(BULK_OUT_EP);
+
+    if (dwc2_ep_disable(ctl_reg, int_reg) == 0) {
+        return;
+    }
+
+    /* The endpoint is still enabled: flush its FIFO and retry the disable. */
+    if (is_in) {
+        dwc2_flush_tx_fifo(BULK_IN_EP);
+    } else {
+        dwc2_flush_rx_fifo();
+    }
+    if (dwc2_ep_disable(ctl_reg, int_reg) == 0) {
+        return;
+    }
+
+    /* Wedged transfer engine: reset the core and put the device back into a
+     * known state (the host will re-enumerate: DevAddr is cleared). */
+    if (dwc2_core_soft_reset() == 0) {
+        dwc2_program_device();
+        g_configured = 0U;
+    }
+}
+
+/* pktcnt for a bulk transfer. len <= USB_DMA_CHUNK_MAX and the bulk MPS is
+ * >= 64, so the result never exceeds USB_TSIZ_PKTCNT_MAX (see the
+ * _Static_assert at the top of this file). (B18) */
+static uint32_t bulk_pktcnt(uint32_t len) {
+    return (len == 0U) ? 1U : ((len + g_bulk_mps - 1U) >> g_bulk_mps_shift);
+}
+
 /* Asynchronous single-chunk bulk transfers (one outstanding per direction).
  * The synchronous wrappers below keep the exact same register sequence and
  * behaviour as before; the async pair lets streaming handlers overlap a
  * DWC2 DMA transfer with OneNAND work on the other buffer (ping-pong). */
 static int dwc2_bulk_in_start(const void *dma_buf, uint32_t len) {
-    uint32_t mps = g_bulk_mps;
-    uint32_t pktcnt = (len == 0U) ? 1U : ((len + mps - 1U) >> g_bulk_mps_shift);
+    /* Never program TSIZ/DMA while the endpoint is enabled (databook); if a
+     * previous timeout leaked EPENA, take the channel down first (B1). */
+    if ((rd32(DWC2_DIEPCTL(BULK_IN_EP)) & DEPCTL_EPENA) != 0U) {
+        dwc2_bulk_abort(1);
+    }
+    uint32_t pktcnt = bulk_pktcnt(len);
 
     wr32(DWC2_DIEPINT(BULK_IN_EP), 0xFFFFFFFFU);
     wr32(DWC2_DIEPTSIZ(BULK_IN_EP), (pktcnt << 19) | (len & 0x7FFFFU));
@@ -607,15 +846,25 @@ static int dwc2_bulk_in_dma(const void *dma_buf, uint32_t len) {
     if (dwc2_bulk_in_start(dma_buf, len) != 0) {
         return -1;
     }
-    volatile uint32_t timeout = USB_POLL_TIMEOUT;
-    while (dwc2_bulk_in_poll() == 0 && --timeout) {
+    uint32_t timeout = USB_POLL_TIMEOUT;
+    while (dwc2_bulk_in_poll() == 0 && --timeout != 0U) {
     }
-    return (timeout == 0U) ? -1 : 0;
+    if (timeout == 0U) {
+        /* Watchdog: never leave the channel armed (B1/B10). */
+        g_usb_bulk_timeouts++;
+        dwc2_bulk_abort(1);
+        return -1;
+    }
+    return 0;
 }
 
 static int dwc2_bulk_out_start(void *dma_buf, uint32_t len) {
-    uint32_t mps = g_bulk_mps;
-    uint32_t pktcnt = (len == 0U) ? 1U : ((len + mps - 1U) >> g_bulk_mps_shift);
+    /* See dwc2_bulk_in_start(): take a leaked enabled endpoint down before
+     * programming TSIZ/DMA (B1). */
+    if ((rd32(DWC2_DOEPCTL(BULK_OUT_EP)) & DEPCTL_EPENA) != 0U) {
+        dwc2_bulk_abort(0);
+    }
+    uint32_t pktcnt = bulk_pktcnt(len);
 
     wr32(DWC2_DOEPINT(BULK_OUT_EP), 0xFFFFFFFFU);
     wr32(DWC2_DOEPTSIZ(BULK_OUT_EP), (pktcnt << 19) | (len & 0x7FFFFU));
@@ -643,30 +892,48 @@ static int dwc2_bulk_out_dma(void *dma_buf, uint32_t len) {
     if (dwc2_bulk_out_start(dma_buf, len) != 0) {
         return -1;
     }
-    volatile uint32_t timeout = USB_POLL_TIMEOUT;
-    while (dwc2_bulk_out_poll() == 0 && --timeout) {
+    uint32_t timeout = USB_POLL_TIMEOUT;
+    while (dwc2_bulk_out_poll() == 0 && --timeout != 0U) {
     }
-    return (timeout == 0U) ? -1 : 0;
+    if (timeout == 0U) {
+        /* Watchdog: never leave the channel armed (B1/B10). */
+        g_usb_bulk_timeouts++;
+        dwc2_bulk_abort(0);
+        return -1;
+    }
+    return 0;
 }
 
+/* 1 = the buffer can be handed to the DWC2 DMA engine as-is (4-byte aligned
+ * and entirely inside one of the two DMA windows), 0 = the caller must go
+ * through the bounce buffers. See the USB_DMA_WINDOW_* comment at the top. */
 static int is_dma_direct_buf(const void *buf, uint32_t len) {
-    uint32_t addr = (uint32_t)buf;
-    if ((addr & 3U) != 0U || len == 0U) return 0;
-    if (addr >= 0x60000000U && addr < 0x64000000U) return 1;
-    if (addr >= 0x00080000U && addr < 0x000B0000U) return 1;
+    uint32_t addr = (uint32_t)(uintptr_t)buf;
+    if (len == 0U || (addr & 3U) != 0U) return 0;
+    if (len > 0xFFFFFFFFU - addr) return 0; /* end-address overflow guard */
+    uint32_t end = addr + len;
+    if (addr >= USB_DMA_WINDOW_SDRAM_LO && end <= USB_DMA_WINDOW_SDRAM_HI) return 1;
+    if (addr >= USB_DMA_WINDOW_SRAM_LO && end <= USB_DMA_WINDOW_SRAM_HI) return 1;
     return 0;
 }
 
 int usb_send(const void *buf, uint32_t len) {
     if (!buf && len != 0U) return -1;
     if (len == 0U) {
-        return dwc2_bulk_in_dma(SRAM_TX_DMA_BUF, 0U);
+        /* ZLP: DWC2 latches the DMA address but moves no data. */
+        return dwc2_bulk_in_dma(&s_zlp_word, 0U);
     }
 
     const uint8_t *p = (const uint8_t *)buf;
     int direct = is_dma_direct_buf(buf, len);
     uint32_t max_chunk = direct ? USB_DMA_CHUNK_MAX : USB_SRAM_DMA_MAX;
     uint32_t offset = 0U;
+
+    if (!direct) {
+        /* Unaligned or out-of-window buffer: bounce through the aligned
+         * SYSRAM scratch buffer (B13 - observable, see the counter). */
+        g_usb_bounce_transfers++;
+    }
 
     while (offset < len) {
         uint32_t chunk = len - offset;
@@ -697,6 +964,10 @@ int usb_recv(void *buf, uint32_t len) {
     int direct = is_dma_direct_buf(buf, len);
     uint32_t max_chunk = direct ? USB_DMA_CHUNK_MAX : USB_SRAM_DMA_MAX;
     uint32_t offset = 0U;
+
+    if (!direct) {
+        g_usb_bounce_transfers++;
+    }
 
     while (offset < len) {
         uint32_t chunk = len - offset;

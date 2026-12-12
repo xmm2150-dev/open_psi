@@ -25,6 +25,10 @@
 
 static int g_onenand_ready = 0;
 
+/* Lazy OneNAND init. onenand_init() no longer issues UNLOCK_ALL (0x0027):
+ * the first NAND command used to drop the hardware lock of every block,
+ * including the protected 978-1023 range. Only erase/program unlock their
+ * target block now, so this call is safe on the read path too. */
 int agent_ensure_onenand(void) {
     if (!g_onenand_ready) {
         if (onenand_init() != 0) {

@@ -86,6 +86,33 @@
 /* Error codes */
 #define OFLS_ERR_ERASE_FAIL             2U
 
+/* Driver status codes (write/erase/test path). 0 = success, negative = error.
+ * The read path additionally uses ONENAND_ERR_ECC for "uncorrectable ECC,
+ * data still returned": ofls4.c matches the literal -4, keep it stable. */
+#define ONENAND_ERR_ARG        (-1)
+#define ONENAND_ERR_TIMEOUT    (-2)
+#define ONENAND_ERR_ECC        (-4) /* read path only; data is still valid */
+#define ONENAND_ERR_BAD_BLOCK  (-5) /* erase never verified after all retries */
+#define ONENAND_ERR_HW         (-6) /* controller reported an operation error */
+
+/* Bounded erase retry policy (a transient erase error often clears on the
+ * next attempt; the block is only declared bad after the last one). */
+#define ONENAND_ERASE_MAX_ATTEMPTS      3U
+
+/* Busy-poll timeouts, in loop iterations. open_psi has no calibrated delay
+ * source on the RAM path (TIMER0 is only synced by the flash variant), so
+ * these are iteration counts, not microseconds. One iteration is one 16-bit
+ * MMIO read plus loop overhead, i.e. roughly 0.1 us at an assumed >=100 MHz
+ * core clock => the bounds below are ~10..100 ms. They are deliberately
+ * generous upper bounds (OneNAND page load/program < 1 ms, block erase ~2 ms),
+ * not measured timings: a poll that runs out is reported as an error. */
+#define ONENAND_TMO_UNLOCK              100000U
+#define ONENAND_TMO_RESET               200000U
+#define ONENAND_TMO_OTP_ACCESS          100000U
+#define ONENAND_TMO_PAGE_LOAD           500000U
+#define ONENAND_TMO_PROGRAM             500000U
+#define ONENAND_TMO_ERASE              1000000U
+
 /* Hardware Diagnostic Globals */
 extern uint16_t g_onenand_last_ctrl_stat;
 extern uint16_t g_onenand_last_int_stat;
@@ -95,11 +122,19 @@ extern uint16_t g_onenand_last_wp_stat;
  * Split out so the read-only half and the write half share one copy. */
 uint16_t onenand_read16(uint32_t addr);
 void     onenand_write16(uint32_t addr, uint16_t val);
+
+/* Poll reg until expected_flag is set AND the controller is no longer busy
+ * (ONGO clear in CTRL_STATUS). Returns 0 on completion, ONENAND_ERR_TIMEOUT
+ * if the flag never settles inside timeout_loops iterations. */
 int      onenand_wait_ready(uint32_t reg, uint16_t expected_flag, uint32_t timeout_loops);
 
 /* Function Prototypes (read path: onenand_read.c; write path: onenand_write.c) */
 int  onenand_init(void);
 void onenand_read_ids(uint16_t *mfr_id, uint16_t *dev_id);
+/* Explicit/dangerous: clears the hardware lock of EVERY block including the
+ * protected 978-1023 range. Nothing calls it by default - onenand_init() no
+ * longer runs it, and erase/program unlock only their target block via
+ * onenand_unlock_block(). Kept for diagnostic/manual use. */
 int  onenand_unlock_all(void);
 int  onenand_unlock_block(uint32_t block);
 int  onenand_erase_block(uint32_t block);

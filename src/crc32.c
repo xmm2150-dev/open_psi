@@ -23,14 +23,20 @@ uint32_t crc32_update(uint32_t crc, const void *data, size_t len) {
 
     const uint8_t *p = (const uint8_t *)data;
 
-    while (len > 0 && (((uintptr_t)p & 3U) != 0U)) {
-        crc = s_crc_table[(crc ^ *p++) & 0xFFU] ^ (crc >> 8);
-        len--;
-    }
-
-    const uint32_t *p32 = (const uint32_t *)p;
+    /* 4-byte unrolled loop. The word is assembled from individual bytes
+     * instead of casting `const uint8_t *` to `const uint32_t *`: that cast
+     * violated strict aliasing (undefined behaviour at -O2, and GCC could
+     * reorder the loads) and made the result depend on the host byte order.
+     * Explicit little-endian assembly matches the previous on-target
+     * (little-endian ARM) behaviour byte for byte, so the CRC value is
+     * unchanged, and it also drops the alignment prologue. */
     while (len >= 4U) {
-        crc ^= *p32++;
+        uint32_t w = (uint32_t)p[0]
+                   | ((uint32_t)p[1] << 8)
+                   | ((uint32_t)p[2] << 16)
+                   | ((uint32_t)p[3] << 24);
+        p += 4U;
+        crc ^= w;
         crc = s_crc_table[crc & 0xFFU] ^ (crc >> 8);
         crc = s_crc_table[crc & 0xFFU] ^ (crc >> 8);
         crc = s_crc_table[crc & 0xFFU] ^ (crc >> 8);
@@ -38,7 +44,6 @@ uint32_t crc32_update(uint32_t crc, const void *data, size_t len) {
         len -= 4U;
     }
 
-    p = (const uint8_t *)p32;
     while (len > 0) {
         crc = s_crc_table[(crc ^ *p++) & 0xFFU] ^ (crc >> 8);
         len--;

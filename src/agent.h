@@ -21,6 +21,12 @@
  * Wire compatibility: none with v2/v3 by design. The 16-byte RESP/PONG
  * readiness beacon still precedes the session (bootstrap only); its
  * version field now carries 4.
+ *
+ * DEV-only commands: MMIO_WRITE (0x1C) and ICU_PROBE (0x1D) exist purely
+ * for hardware bring-up, are advertised via OFLS4_CAP_MMIO_WRITE /
+ * OFLS4_CAP_ICU_PROBE and both require OFLS4_FLAG_CONFIRM. MMIO_WRITE
+ * refuses the SCU/EBU/DWC2/PHY windows; ICU_PROBE (which reprograms ICU
+ * masks/priorities and CPU IRQ state) restores them on STOP. See ofls4.c.
  */
 
 #define AGENT_PROTOCOL_VERSION  4U
@@ -43,10 +49,13 @@
 #define OFLS4_CAP_MEM           (1U << 9)  /* MEM_READ/MEM_WRITE (ex-RDMP) */
 #define OFLS4_CAP_OTP           (1U << 10) /* OTP_READ */
 #define OFLS4_CAP_ASYNC_STREAM  (1U << 11) /* reserved (async ping-pong removed) */
-#define OFLS4_CAP_MMIO_WRITE    (1U << 12) /* MMIO_WRITE command (dev pokes) */
+#define OFLS4_CAP_MMIO_WRITE    (1U << 12) /* MMIO_WRITE dev poke; needs FLAG_CONFIRM */
+#define OFLS4_CAP_ICU_PROBE     (1U << 13) /* DEV TEMP ICU_PROBE; needs FLAG_CONFIRM */
 
 /* Request flags. */
-#define OFLS4_FLAG_CONFIRM      (1U << 0)  /* TEST_ECC destructive consent */
+#define OFLS4_FLAG_CONFIRM      (1U << 0)  /* explicit consent: TEST_ECC, FUS block
+                                            * 995 writes/erase, MMIO_WRITE,
+                                            * ICU_PROBE (DEV) */
 #define OFLS4_FLAG_RAW          (1U << 1)  /* main+spare (2112 B) payloads */
 
 /* Response flags. */
@@ -100,7 +109,12 @@
 #define OFLS4_CMD_JOB_STATUS       0x19U
 #define OFLS4_CMD_JOB_CONTINUE     0x1AU
 #define OFLS4_CMD_JOB_CANCEL       0x1BU
-#define OFLS4_CMD_MMIO_WRITE       0x1CU /* dev: write 4..64 B to MMIO 0xE0000000..0xEFFFFFFF */
+#define OFLS4_CMD_MMIO_WRITE       0x1CU /* DEV: 4..64 B MMIO poke, needs FLAG_CONFIRM;
+                                          * SCU/EBU/DWC2/PHY windows are refused */
+#define OFLS4_CMD_ICU_PROBE        0x1DU /* DEV TEMP: addr=subop 0=start 1=stop 2=reset;
+                                          * progress=counts addr; needs FLAG_CONFIRM;
+                                          * STOP restores ICU mask/prio/threshold,
+                                          * IRQ vector and CPSR.I */
 
 /* Job types (JOB_START arg0 low 16 bits; high 16 bits = start_page for VERIFY). */
 #define OFLS4_JOB_ERASE            1U

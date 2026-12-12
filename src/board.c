@@ -181,11 +181,30 @@ static void timer_init_wait(void) {
 }
 #endif
 
-/* Install high exception vector stubs (subs pc, lr, #8) at 0xFFFF0000..0xFFFF001C */
+/* Install the high exception vectors at 0xFFFF0000 (SCTLR.V=1).
+ *
+ * The blob (src/exc_stubs.S) keeps the eight hardware vector slots and adds a
+ * per-exception stub that records the exception kind in the SYSRAM failure
+ * marker (0x0008E504, magic "EXC\0" | kind) and halts. The old code wrote
+ * "subs pc, lr, #8" into every slot, which silently re-executed the faulting
+ * instruction forever and made a Prefetch Abort look like a dead USB link.
+ *
+ * The RAM build overrides the Data Abort slot afterwards with the recoverable
+ * handler from saferead.S - see install_abort_handler() callers. */
+extern const uint32_t exc_stub_blob[];
+extern const uint32_t exc_stub_blob_end[];
+
 static void install_high_vectors(void) {
-    for (uint32_t i = 0U; i < 8U; i++) {
-        wr32(0xFFFF0000U + i * 4U, 0xE25EF008U);
+    const uint32_t *src = exc_stub_blob;
+    uint32_t dst = 0xFFFF0000U;
+    while (src < exc_stub_blob_end) {
+        wr32(dst, *src);
+        src++;
+        dst += 4U;
     }
+    /* The vector fetch must see the stores: drain the write buffer (CP15
+     * c7,c10,4 - same barrier the DMA paths use). */
+    cp15_drain_write_buffer();
 }
 
 void board_init_early(void) {

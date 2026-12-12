@@ -13,10 +13,15 @@
  *    batch reads add the 64-byte per-page status trailer, CRC covers both);
  *  - writes: payload right after the request header, commands that carry a
  *    trailing CRC32 expect it as the last 4 payload bytes. The agent always
- *    drains the announced payload before validating block/range/CRC, so a
- *    rejected write can never desynchronise the Bulk OUT stream. The
- *    exception is a bad header CRC/session, where lengths are untrusted:
- *    the RX FIFO is flushed and the host must re-HELLO.
+ *    receives/drains the announced payload before validating
+ *    block/range/CRC, so a rejected write does not desynchronise the Bulk
+ *    OUT stream. When the announced length is not protocol-plausible, the
+ *    stream cannot be resynchronised: the announced bytes are discarded
+ *    exactly while that is bounded (resync_payload(), using the per-chunk
+ *    USB timeout), otherwise the RX FIFO is flushed *and the session is
+ *    dropped* so the host must re-HELLO instead of silently desyncing. A
+ *    bad header CRC or a stale session is the same class - lengths are
+ *    untrusted, the FIFO is flushed, the host must re-HELLO.
  *  - BLOCK_ERASE and JOB_CONTINUE(erase) are followed by an 8-byte erase
  *    diagnostic payload {ctrl_status<<16 | wp_status, int_status};
  *  - JOB_STATUS/JOB_START/JOB_CANCEL are followed by a 32-byte job info
@@ -28,12 +33,17 @@
 #include "usb.h"
 #include "crc32.h"
 #include "board.h"
+#include "icu_probe.h"
 
 /* Staging buffers live at the top of SDRAM, outside any plausible kernel
  * load range (the old 0x60100000 spot sat inside the ram-boot load area and
- * corrupted images >1 MiB staged through it). Each buffer is 0x22000 bytes:
+ * corrupted images >1 MiB staged through it). BATCH_BUF and BATCH_BUF2 mark
+ * a contiguous 0x22000-byte region each: BATCH_BUF is the single staging
+ * buffer used by every payload command, BATCH_BUF2 is only the end marker
+ * of that region (the old ping-pong second buffer is gone; the receive path
+ * was unified into one usb_recv - see handle_write_at). Each half is large
  * enough for a full raw batch (135232 B) plus a whole WRITE_AT chunk with
- * per-page trailers (135424 B) without spilling into the next buffer. */
+ * per-page trailers (135424 B) without spilling into the next half. */
 #define BATCH_BUF_ADDR      0x63F00000U
 #define BATCH_BUF           ((uint8_t *)BATCH_BUF_ADDR)
 #define BATCH_BUF2_ADDR     (BATCH_BUF_ADDR + 0x22000U)
@@ -52,6 +62,30 @@ static int staging_overlap(uint32_t target, uint32_t len) {
 #define MEM_READ_MAX        65536U
 #define OTP_READ_MAX        16U
 #define ASYNC_POLL_TIMEOUT  40000000U
+
+/* B15: `1ULL << i` in verify_range() / PAGES_WRITE_SPARSE is only defined
+ * for i < 64, so the batch limit must stay inside the bitmap width. */
+_Static_assert(OFLS4_MAX_BATCH_PAGES <= 64U,
+               "batch page limit must fit the 64-bit mismatch/bitmap words");
+
+/* B14: a worst-case WRITE_AT chunk (data + one CRC32 per page) must fit
+ * BATCH_BUF by construction; the old runtime bound check was dead code
+ * because the linker-independent constants already guaranteed it. */
+_Static_assert(MAX_PAYLOAD_RAW + OFLS4_MAX_BATCH_PAGES * 4U <=
+               (BATCH_BUF2_ADDR - BATCH_BUF_ADDR),
+               "WRITE_AT staging chunk would spill into BATCH_BUF2");
+
+/* Upper bound on the payload amount resync_payload() is willing to discard
+ * for stream resync (matches the historical RAM_WRITE/MEM_WRITE drain
+ * bound). Longer claims cannot be drained in bounded time and are not
+ * protocol valid, so the session is dropped instead. */
+#define DRAIN_HARD_MAX      (16U << 20)
+
+/* The low SYSRAM bank holds the running agent: image, .bss, stacks, DMA
+ * scratch (linker_ram.ld ASSERT(< 0x0008D108); SP is at 0x0009FFF0).
+ * MEM_WRITE must never target it - see handle_mem_write(). */
+#define AGENT_IMAGE_START   0x00080000U
+#define AGENT_IMAGE_END     0x000A0000U
 
 /* Session state. */
 static uint32_t s_session = 0U;
@@ -75,22 +109,57 @@ static uint8_t s_spare[ONENAND_SPARE_SIZE] __attribute__((aligned(4)));
  * drives crc32(), crc32_update() and the per-page + whole-stream states used
  * by NAND_WRITE_AT trailers. */
 
-/* Division by the raw stride (2112) without libgcc 64-bit helpers:
- * approximate with /2048 then correct by a bounded number of steps. */
+/* Division by the raw stride (2112) without libgcc 64-bit helpers.
+ *
+ * Magic-number division: q = (x * M) >> 41 with M = ceil(2^41 / 2112) =
+ * 1041204193 (30 bits, so the UMULL operand fits and the 64-bit product is
+ * exact). Correct for EVERY uint32 input: with e = M*2112 - 2^41 = 64,
+ * the standard round-up bound e * 2^32 <= 2^41 holds, so the multiplier is
+ * provably exact on the whole domain (verified exhaustively over all 2^32
+ * inputs on the host, not just sampled).
+ *
+ * The previous implementation approximated with x>>11 and then corrected
+ * with `while ((q + 1U) * 2112U <= x) q++;`. That loop had two fatal
+ * properties: the correction was unbounded (up to ~28.4M iterations for
+ * x near 0xFFFFFF00), and (q+1U)*2112U is a 32-bit product that wraps.
+ * For x = 0xFFFFFFFF the wrapped product kept the condition true forever,
+ * so a single 32-byte NAND_WRITE_AT frame with addr = 0xFFFFFFFF hung the
+ * agent with no timeout path (USB/DWC2 is not involved in the loop, so
+ * only a power cycle recovered it). Callers must also range-check the
+ * untrusted frame fields before doing stride arithmetic - see
+ * handle_write_at().
+ *
+ * Cost: one UMULL + shift, branch-free and bounded for any input.
+ */
+#define DIV_2112_MAGIC 1041204193U /* ceil(2^41 / 2112), 30 bits */
+#define DIV_2112_SHIFT 41
 static uint32_t div_2112(uint32_t x) {
-    uint32_t q = x >> 11;
-    while ((q + 1U) * 2112U <= x) {
-        q++;
-    }
-    while (q * 2112U > x) {
-        q--;
-    }
-    return q;
+    return (uint32_t)(((uint64_t)x * (uint64_t)DIV_2112_MAGIC) >> DIV_2112_SHIFT);
+}
+
+/* x mod 2112 without a runtime division (no libgcc/aeabi in this image).
+ * Derived from the exact quotient above: the product cannot exceed 32 bits
+ * because q <= x/2112, so this is branch-free and safe for any input. */
+static uint32_t urem_2112(uint32_t x) {
+    return x - div_2112(x) * 2112U;
 }
 
 /* Global page index of a byte offset for the given stride (no division). */
 static uint32_t page_index_of(uint32_t offset, int raw) {
     return raw ? div_2112(offset) : (offset >> 11);
+}
+
+/* Global page index for a byte count/offset that may be OUT OF RANGE, used
+ * only for sizing a payload drain after a rejected frame. The input is
+ * clamped to the chip's byte capacity first, so a hostile frame cannot
+ * steer an enormous conversion; correctness for in-range inputs is
+ * unchanged because the clamp never triggers below that capacity. */
+#define ONENAND_MAX_PAGES_TOTAL \
+    (ONENAND_TOTAL_BLOCKS * ONENAND_PAGES_PER_BLOCK) /* 65536 */
+static uint32_t page_index_bounded(uint32_t bytes, int raw) {
+    uint32_t cap_bytes = ONENAND_MAX_PAGES_TOTAL * (raw ? ONENAND_RAW_PAGE_SIZE
+                                                        : ONENAND_PAGE_SIZE);
+    return page_index_of((bytes < cap_bytes) ? bytes : cap_bytes, raw);
 }
 
 static uint32_t rdle32(const uint8_t *p) {
@@ -133,6 +202,15 @@ static uint32_t popcount64(uint64_t v) {
     return n;
 }
 
+/* B17: every outgoing payload funnels through here. A failed usb_send()
+ * used to be dropped silently; count it into the GET_STATS io_errors
+ * counter instead (a failed response cannot report its own loss). */
+static void send_bytes(const void *buf, uint32_t len) {
+    if (usb_send(buf, len) != 0) {
+        s_stat_io++;
+    }
+}
+
 static void send_resp(const ofls4_req_t *req, uint16_t status, uint16_t flags,
                       uint32_t bytes_done, uint32_t progress, uint32_t payload_crc) {
     ofls4_resp_t resp;
@@ -145,7 +223,7 @@ static void send_resp(const ofls4_req_t *req, uint16_t status, uint16_t flags,
     resp.progress = progress;
     resp.payload_crc = payload_crc;
     resp.hdr_crc = crc32(&resp, OFLS4_HDR_SIZE - 4U);
-    (void)usb_send(&resp, sizeof(resp));
+    send_bytes(&resp, sizeof(resp));
 }
 
 /* Receive exactly len payload bytes plus a 4-byte CRC32 trailer.
@@ -173,10 +251,38 @@ static int drain_discard(uint32_t len) {
     return 0;
 }
 
-/* Protected = blocks 978..1023 (with the single-block 995 FUS exception). */
-static int range_protected(uint32_t start, uint32_t count) {
+/* B2: resynchronise the Bulk OUT stream after a rejected write. `units` of
+ * `unit_size` bytes plus `trailer` bytes is the payload claimed by the
+ * request header; those fields are untrusted, so the product is range
+ * checked before any arithmetic and never overflows. When the claim is
+ * bounded and actually arrives (usb_recv() has its own per-chunk USB
+ * timeout, so a host that stops sending cannot hang the agent), it is
+ * discarded exactly. Otherwise the stream cannot be trusted any more: the
+ * RX FIFO is flushed and the session is dropped so the host must re-HELLO
+ * instead of silently desyncing every following frame. */
+static void resync_payload(uint32_t units, uint32_t unit_size, uint32_t trailer) {
+    /* No runtime division here: open_psi links no libgcc/aeabi helpers.
+     * __builtin_mul_overflow lowers to umull + compare on ARMv6KZ. */
+    uint32_t total = 0U;
+    if (unit_size != 0U && trailer <= DRAIN_HARD_MAX &&
+        !__builtin_mul_overflow(units, unit_size, &total) &&
+        total <= (DRAIN_HARD_MAX - trailer)) {
+        if (drain_discard(total + trailer) == 0) {
+            return;
+        }
+    }
+    usb_flush_rx();
+    s_session = 0U;
+}
+
+/* Protected = blocks 978..1023 (with the single-block 995 FUS exception).
+ * Returns 0 = allowed, 1 = NVRAM-protected (ERR_NVRAM), 2 = block 995
+ * without FLAG_CONFIRM (ERR_ARG): the FUS flag may only be touched by an
+ * explicitly consented single-block erase/write. A range that merely spans
+ * 995 stays fully protected. */
+static int range_protected(uint32_t start, uint32_t count, uint16_t flags) {
     if (count == 1U && start == ONENAND_BOOT_FLAG_BLOCK) {
-        return 0;
+        return ((flags & OFLS4_FLAG_CONFIRM) != 0U) ? 0 : 2;
     }
     if (start >= ONENAND_PROTECTED_BLOCK_START) {
         return 1;
@@ -327,7 +433,7 @@ static void send_erase_diag(const idem_t *hit) {
     uint32_t diag[2];
     diag[0] = hit ? hit->diag0 : erase_diag0();
     diag[1] = hit ? hit->diag1 : erase_diag1();
-    (void)usb_send(diag, sizeof(diag));
+    send_bytes(diag, sizeof(diag));
 }
 
 /* Erase `count` blocks starting at `start` (caller validated range).
@@ -369,6 +475,7 @@ typedef struct {
     uint32_t mismatch_count;
     uint32_t err_status;
     uint32_t last_slice; /* pages in the last executed VERIFY slice (retry drain/cache) */
+    uint16_t flags;      /* request flags captured at JOB_START (FUS/CONFIRM gating) */
 } job_t;
 
 static job_t s_job;
@@ -389,6 +496,7 @@ static void job_reset(void) {
     s_job.mismatch_count = 0U;
     s_job.err_status = 0U;
     s_job.last_slice = 0U;
+    s_job.flags = 0U;
 }
 
 static void send_job_info(void) {
@@ -401,7 +509,7 @@ static void send_job_info(void) {
     info[5] = s_job.cur_page;
     info[6] = s_job.mismatch_count;
     info[7] = s_job.err_status;
-    (void)usb_send(info, sizeof(info));
+    send_bytes(info, sizeof(info));
 }
 
 static void job_respond(const ofls4_req_t *req, uint16_t status) {
@@ -468,7 +576,7 @@ static void send_verify_result(const uint64_t *res) {
     wrle64(out, res[0]);
     wrle64(out + 8, res[1]);
     wrle64(out + 16, res[2]);
-    (void)usb_send(out, sizeof(out));
+    send_bytes(out, sizeof(out));
 }
 
 static uint16_t verify_status(const uint64_t *res) {
@@ -512,7 +620,8 @@ static void handle_hello(ofls4_req_t *req) {
     info.features = OFLS4_CAP_HDR_CRC32 | OFLS4_CAP_SEQ | OFLS4_CAP_IDEMPOTENT |
                     OFLS4_CAP_BATCH | OFLS4_CAP_STREAM_AT | OFLS4_CAP_VERIFY |
                     OFLS4_CAP_SPARSE | OFLS4_CAP_JOBS | OFLS4_CAP_STATS |
-                    OFLS4_CAP_MEM | OFLS4_CAP_OTP | OFLS4_CAP_MMIO_WRITE;
+                    OFLS4_CAP_MEM | OFLS4_CAP_OTP | OFLS4_CAP_MMIO_WRITE |
+                    OFLS4_CAP_ICU_PROBE;
     info.max_batch_pages = OFLS4_MAX_BATCH_PAGES;
     info.max_payload = MAX_PAYLOAD_RAW;
     info.header_size = OFLS4_HDR_SIZE;
@@ -522,7 +631,7 @@ static void handle_hello(ofls4_req_t *req) {
 
     send_resp(req, OFLS4_OK, OFLS4_RESP_DONE, (uint32_t)sizeof(info),
               info.max_payload, info.features);
-    (void)usb_send(&info, sizeof(info));
+    send_bytes(&info, sizeof(info));
 }
 
 static void handle_block_erase(ofls4_req_t *req) {
@@ -547,8 +656,10 @@ static void handle_block_erase(ofls4_req_t *req) {
         send_erase_diag(NULL);
         return;
     }
-    if (range_protected(start, slice)) {
-        send_resp(req, OFLS4_ERR_NVRAM, 0U, 0U, start, 0U);
+    int prot = range_protected(start, slice, req->flags);
+    if (prot != 0) {
+        /* 2 = block 995 (FUS) without FLAG_CONFIRM. */
+        send_resp(req, (prot == 2) ? OFLS4_ERR_ARG : OFLS4_ERR_NVRAM, 0U, 0U, start, 0U);
         send_erase_diag(NULL);
         return;
     }
@@ -583,6 +694,12 @@ static void handle_page_write(ofls4_req_t *req, int raw) {
     }
     if (ONENAND_IS_PROTECTED_BLOCK(block)) {
         send_resp(req, OFLS4_ERR_NVRAM, 0U, 0U, 0U, calc);
+        return;
+    }
+    /* B4: block 995 (FUS flag) is outside ONENAND_IS_PROTECTED_BLOCK and may
+     * only be written with explicit FLAG_CONFIRM consent. */
+    if (block == ONENAND_BOOT_FLAG_BLOCK && (req->flags & OFLS4_FLAG_CONFIRM) == 0U) {
+        send_resp(req, OFLS4_ERR_ARG, 0U, 0U, 0U, calc);
         return;
     }
     if (rc == 1) {
@@ -647,7 +764,7 @@ static void handle_page_read(ofls4_req_t *req, int raw) {
     uint32_t crc = crc32(data, stride);
     send_resp(req, (err == 0) ? OFLS4_OK : OFLS4_ERR_ECC, OFLS4_RESP_DONE,
               stride, block * ONENAND_PAGES_PER_BLOCK + page, crc);
-    (void)usb_send(data, stride);
+    send_bytes(data, stride);
 }
 
 static void handle_pages_write(ofls4_req_t *req, int raw) {
@@ -660,12 +777,9 @@ static void handle_pages_write(ofls4_req_t *req, int raw) {
     int range_ok = (count >= 1U && count <= OFLS4_MAX_BATCH_PAGES &&
                     start <= (ONENAND_PAGES_PER_BLOCK - count));
     if (!range_ok) {
-        /* Drain the announced payload so the stream stays in sync. */
-        if (count <= 4096U) {
-            (void)drain_discard(payload + 4U);
-        } else {
-            usb_flush_rx();
-        }
+        /* Drain the announced payload (count*stride + CRC32) or drop the
+         * session: `payload` may already have wrapped for a bogus count. */
+        resync_payload(count, stride, 4U);
         send_resp(req, OFLS4_ERR_ARG, 0U, 0U, 0U, 0U);
         return;
     }
@@ -681,6 +795,12 @@ static void handle_pages_write(ofls4_req_t *req, int raw) {
     }
     if (ONENAND_IS_PROTECTED_BLOCK(block)) {
         send_resp(req, OFLS4_ERR_NVRAM, 0U, 0U, 0U, calc);
+        return;
+    }
+    /* B4: block 995 (FUS flag) is outside ONENAND_IS_PROTECTED_BLOCK and may
+     * only be written with explicit FLAG_CONFIRM consent. */
+    if (block == ONENAND_BOOT_FLAG_BLOCK && (req->flags & OFLS4_FLAG_CONFIRM) == 0U) {
+        send_resp(req, OFLS4_ERR_ARG, 0U, 0U, 0U, calc);
         return;
     }
     if (rc == 1) {
@@ -732,7 +852,8 @@ static void handle_pages_write_sparse(ofls4_req_t *req) {
     uint32_t present = (req->arg1 >> 16) & 0xFFFFU;
 
     if (present > OFLS4_MAX_BATCH_PAGES) {
-        usb_flush_rx();
+        /* Announced wire payload is 8 (bitmap) + present*stride + CRC32. */
+        resync_payload(present, stride, 12U);
         send_resp(req, OFLS4_ERR_ARG, 0U, 0U, 0U, 0U);
         return;
     }
@@ -757,6 +878,11 @@ static void handle_pages_write_sparse(ofls4_req_t *req) {
     uint32_t calc = crc32(BATCH_BUF, 8U + data_bytes);
     if (ONENAND_IS_PROTECTED_BLOCK(block)) {
         send_resp(req, OFLS4_ERR_NVRAM, 0U, 0U, 0U, calc);
+        return;
+    }
+    /* B4: sparse writes into the FUS block need explicit FLAG_CONFIRM. */
+    if (block == ONENAND_BOOT_FLAG_BLOCK && (req->flags & OFLS4_FLAG_CONFIRM) == 0U) {
+        send_resp(req, OFLS4_ERR_ARG, 0U, 0U, 0U, calc);
         return;
     }
     if (calc != rdle32(BATCH_BUF + 8U + data_bytes)) {
@@ -838,18 +964,16 @@ static void handle_pages_read(ofls4_req_t *req, int raw) {
     uint16_t st = any_err ? OFLS4_ERR_IO : (any_ecc ? OFLS4_ERR_ECC : OFLS4_OK);
     send_resp(req, st, OFLS4_RESP_DONE, payload,
               block * ONENAND_PAGES_PER_BLOCK + start + count, crc);
-    (void)usb_send(BATCH_BUF, total);
+    send_bytes(BATCH_BUF, total);
 }
 
 static void handle_ram_write(ofls4_req_t *req) {
     uint32_t target = req->addr;
     uint32_t len = req->arg1;
     if (len == 0U || len > MAX_PAYLOAD_MAIN) {
-        if (len <= 16777216U) {
-            (void)drain_discard(len + 4U);
-        } else {
-            usb_flush_rx();
-        }
+        /* Announced payload is len + CRC32; drain exactly or drop the
+         * session when the claim is out of the trusted range. */
+        resync_payload(len, 1U, 4U);
         send_resp(req, OFLS4_ERR_ARG, 0U, 0U, target, 0U);
         return;
     }
@@ -937,7 +1061,7 @@ static void handle_test_ecc(ofls4_req_t *req) {
     if (st == OFLS4_OK) {
         uint32_t crc = crc32(s_spare, ONENAND_SPARE_SIZE);
         send_resp(req, st, OFLS4_RESP_DONE, ONENAND_SPARE_SIZE, req->addr, crc);
-        (void)usb_send(s_spare, ONENAND_SPARE_SIZE);
+        send_bytes(s_spare, ONENAND_SPARE_SIZE);
     } else {
         send_resp(req, st, OFLS4_RESP_DONE, 0U, req->addr, 0U);
     }
@@ -992,7 +1116,7 @@ static void handle_read_at(ofls4_req_t *req) {
     uint32_t crc = crc32(BATCH_BUF, len);
     uint16_t st = any_err ? OFLS4_ERR_IO : (any_ecc ? OFLS4_ERR_ECC : OFLS4_OK);
     send_resp(req, st, OFLS4_RESP_DONE, len, offset + len, crc);
-    (void)usb_send(BATCH_BUF, len);
+    send_bytes(BATCH_BUF, len);
 }
 
 static void handle_write_at(ofls4_req_t *req) {
@@ -1003,52 +1127,72 @@ static void handle_write_at(ofls4_req_t *req) {
     uint32_t offset = req->addr;
     uint32_t len = req->arg1;
     uint32_t seg_len = stride + 4U;
-    uint32_t gpage0 = page_index_of(offset, raw);
-    uint32_t npages = page_index_of(len, raw);
-    uint32_t len_rem = len - npages * stride;
-    uint32_t off_rem = offset - gpage0 * stride;
+
+    /* Trusted-bound check FIRST, before any stride arithmetic.
+     *
+     * offset/len come straight from an untrusted frame. The old code ran
+     * page_index_of() on them (page_index_of(len) even on a byte count)
+     * before validating anything, so a bogus frame drove the offset
+     * conversion with an arbitrary 32-bit value. Keep the ordering
+     * "validate, then compute": every use of div_2112()/page_index_of()
+     * below is fed only by fields that already passed this gate.
+     *
+     * Page alignment is tested with a remainder, not a division: the image
+     * links no libgcc/aeabi helpers, so a runtime `%` on a variable stride
+     * would pull in __aeabi_uidivmod. For the raw stride the remainder
+     * comes from urem_2112() (magic-number based, exact for any uint32);
+     * for the main stride it is a mask, because 2048 is a power of two. */
+    uint32_t off_rem = raw ? urem_2112(offset) : (offset & 2047U);
+    uint32_t len_rem = raw ? urem_2112(len) : (len & 2047U);
 
     int basic_ok = (len >= stride && len <= max_payload && len_rem == 0U &&
                     off_rem == 0U && offset <= total_logical &&
                     len <= (total_logical - offset));
     if (!basic_ok) {
-        /* Host announces npages page segments (+1 partial). Only drain
-         * when the announced length is in the protocol-valid range:
-         * beyond it the claim arithmetic could overflow and cannot be
-         * trusted, so just flush the RX FIFO. */
-        if (len <= MAX_PAYLOAD_RAW) {
-            uint32_t claim = npages * seg_len + (len_rem != 0U ? seg_len : 0U);
-            (void)drain_discard(claim);
-        } else {
-            usb_flush_rx();
-        }
+        /* The host announces page segments (+1 for a partial page). Its
+         * claim is untrusted, so resync_payload() range-checks the drain
+         * size with __builtin_mul_overflow before touching the FIFO; if the
+         * claim is implausible the session is dropped instead of guessing.
+         * The segment count is derived with the same bounded helpers, so no
+         * unvalidated field reaches an arithmetic loop or a division. */
+        uint32_t segs = page_index_bounded(len, raw) +
+                        ((len_rem != 0U) ? 1U : 0U);
+        resync_payload(segs, seg_len, 0U);
         send_resp(req, OFLS4_ERR_ARG, 0U, 0U, offset, 0U);
         return;
     }
 
-    /* Protected-range precheck across every covered block. */
+    uint32_t gpage0 = page_index_of(offset, raw); /* offset is now validated */
+    uint32_t npages = page_index_of(len, raw);    /* len is now validated */
+
+    /* Protected-range precheck across every covered block (B4: block 995,
+     * the FUS flag, additionally needs FLAG_CONFIRM and is not covered by
+     * ONENAND_IS_PROTECTED_BLOCK). */
     uint32_t first_block = gpage0 / ONENAND_PAGES_PER_BLOCK;
     uint32_t last_gpage = gpage0 + npages - 1U;
     uint32_t last_block = last_gpage / ONENAND_PAGES_PER_BLOCK;
     for (uint32_t b = first_block; b <= last_block; b++) {
         if (ONENAND_IS_PROTECTED_BLOCK(b)) {
-            (void)drain_discard(npages * seg_len);
+            resync_payload(npages, seg_len, 0U);
             send_resp(req, OFLS4_ERR_NVRAM, 0U, 0U, offset, 0U);
             return;
         }
+    }
+    if (first_block <= ONENAND_BOOT_FLAG_BLOCK && ONENAND_BOOT_FLAG_BLOCK <= last_block &&
+        (req->flags & OFLS4_FLAG_CONFIRM) == 0U) {
+        resync_payload(npages, seg_len, 0U);
+        send_resp(req, OFLS4_ERR_ARG, 0U, 0U, offset, 0U);
+        return;
     }
 
     /* Receive the whole chunk in ONE usb_recv into the staging buffer.
      * (The previous ping-pong per-page receives split the Bulk OUT stream
      * at seg_len boundaries that are not MPS multiples: DWC2 DMA stops
      * at the programmed transfer size mid-packet and the remainder of
-     * that packet is lost, desyncing every following page.) */
+     * that packet is lost, desyncing every following page.) The chunk
+     * always fits BATCH_BUF - see the _Static_assert at the top; the old
+     * runtime bound check here was unreachable dead code. */
     uint32_t total_wire = len + npages * 4U;
-    if (total_wire > (BATCH_BUF2_ADDR - BATCH_BUF_ADDR)) {
-        (void)drain_discard(total_wire);
-        send_resp(req, OFLS4_ERR_ARG, 0U, 0U, offset, 0U);
-        return;
-    }
     if (usb_recv(BATCH_BUF, total_wire) != 0) {
         send_resp(req, OFLS4_ERR_USB, 0U, 0U, offset, 0U);
         return;
@@ -1133,18 +1277,16 @@ static void handle_mem_read(ofls4_req_t *req) {
     }
     uint32_t crc = crc32(BATCH_BUF, len);
     send_resp(req, aborts ? OFLS4_ERR_IO : OFLS4_OK, OFLS4_RESP_DONE, len, addr + len, crc);
-    (void)usb_send(BATCH_BUF, len);
+    send_bytes(BATCH_BUF, len);
 }
 
 static void handle_mem_write(ofls4_req_t *req) {
     uint32_t target = req->addr;
     uint32_t len = req->arg1;
     if (len == 0U || len > MAX_PAYLOAD_MAIN) {
-        if (len <= 16777216U) {
-            (void)drain_discard(len + 4U);
-        } else {
-            usb_flush_rx();
-        }
+        /* Announced payload is len + CRC32; drain exactly or drop the
+         * session when the claim is out of the trusted range. */
+        resync_payload(len, 1U, 4U);
         send_resp(req, OFLS4_ERR_ARG, 0U, 0U, target, 0U);
         return;
     }
@@ -1156,7 +1298,9 @@ static void handle_mem_write(ofls4_req_t *req) {
     }
     int in_sdram = (target >= 0x60000000U && target < 0x64000000U &&
                     len <= (0x64000000U - target));
-    int in_sysram = (target >= 0x00080000U && target < 0x000C0000U &&
+    /* Upper SYSRAM bank only (0x000A0000..0x000BFFFF); [AGENT_IMAGE_START,
+     * AGENT_IMAGE_END) holds the running agent, .bss, stacks, and DMA bounce. */
+    int in_sysram = (target >= AGENT_IMAGE_END && target < 0x000C0000U &&
                      len <= (0x000C0000U - target));
     if (!in_sdram && !in_sysram) {
         send_resp(req, OFLS4_ERR_ARG, 0U, 0U, target, calc);
@@ -1242,7 +1386,7 @@ static void handle_get_stats(ofls4_req_t *req) {
     st.session_id = s_session;
     send_resp(req, OFLS4_OK, OFLS4_RESP_DONE, (uint32_t)sizeof(st), 0U,
               crc32(&st, sizeof(st)));
-    (void)usb_send(&st, sizeof(st));
+    send_bytes(&st, sizeof(st));
 }
 
 static void handle_otp_read(ofls4_req_t *req) {
@@ -1272,7 +1416,7 @@ static void handle_otp_read(ofls4_req_t *req) {
     uint32_t crc = crc32(BATCH_BUF, total);
     send_resp(req, any_err ? OFLS4_ERR_IO : OFLS4_OK, OFLS4_RESP_DONE,
               total, page + count, crc);
-    (void)usb_send(BATCH_BUF, total);
+    send_bytes(BATCH_BUF, total);
 }
 
 static void handle_job_start(ofls4_req_t *req) {
@@ -1280,7 +1424,7 @@ static void handle_job_start(ofls4_req_t *req) {
     int lk = idem_lookup(req, 0U, &hit);
     if (lk == 1) {
         send_cached(req, &hit);
-        (void)usb_send(hit.job_info, sizeof(hit.job_info));
+        send_bytes(hit.job_info, sizeof(hit.job_info));
         return;
     }
     if (lk == 2) {
@@ -1307,9 +1451,13 @@ static void handle_job_start(ofls4_req_t *req) {
         send_resp(req, OFLS4_ERR_ARG, 0U, 0U, req->addr, 0U);
         return;
     }
-    if (type == JOB_TYPE_ERASE && range_protected(req->addr, total)) {
-        send_resp(req, OFLS4_ERR_NVRAM, 0U, 0U, req->addr, 0U);
-        return;
+    if (type == JOB_TYPE_ERASE) {
+        int prot = range_protected(req->addr, total, req->flags);
+        if (prot != 0) {
+            /* 2 = block 995 (FUS) without FLAG_CONFIRM. */
+            send_resp(req, (prot == 2) ? OFLS4_ERR_ARG : OFLS4_ERR_NVRAM, 0U, 0U, req->addr, 0U);
+            return;
+        }
     }
     s_job_counter++;
     if (s_job_counter == 0U) {
@@ -1328,6 +1476,7 @@ static void handle_job_start(ofls4_req_t *req) {
     s_job.cur_page = start_page;
     s_job.mismatch_count = 0U;
     s_job.err_status = 0U;
+    s_job.flags = req->flags;
 
     job_respond(req, OFLS4_OK);
     send_job_info();
@@ -1404,10 +1553,14 @@ static void handle_job_continue(ofls4_req_t *req) {
         }
         uint32_t remaining = s_job.total - s_job.done;
         uint32_t slice = (remaining > ERASE_SLICE_MAX) ? ERASE_SLICE_MAX : remaining;
-        if (range_protected(s_job.cur_block, slice)) {
+        int prot = range_protected(s_job.cur_block, slice, s_job.flags);
+        if (prot != 0) {
+            /* The job was started with the flags it carries, so a 995 without
+             * FLAG_CONFIRM (prot == 2) is an argument-level rejection. */
+            uint16_t st_prot = (prot == 2) ? OFLS4_ERR_ARG : OFLS4_ERR_NVRAM;
             s_job.state = OFLS4_JOBSTATE_ERROR;
-            s_job.err_status = OFLS4_ERR_NVRAM;
-            send_resp(req, OFLS4_ERR_NVRAM, 0U, s_job.done, s_job.cur_block, s_job.id);
+            s_job.err_status = st_prot;
+            send_resp(req, st_prot, 0U, s_job.done, s_job.cur_block, s_job.id);
             send_erase_diag(NULL);
             return;
         }
@@ -1510,20 +1663,31 @@ static void handle_job_continue(ofls4_req_t *req) {
     }
 }
 
+static int mmio_window_overlaps(uint32_t addr, uint32_t len, uint32_t win_start, uint32_t win_end) {
+    return (addr < win_end) && ((addr + len) > win_start);
+}
+
+static int mmio_write_protected(uint32_t addr, uint32_t len) {
+    /* Refuse DWC2 USB (0xE2200000), USB PHY (0xE4800000), SCU/SDRAM
+     * (0xE4900000), and EBU register window (0xE8000000..0xE8FFFFFF), as
+     * documented in agent.h. */
+    if (mmio_window_overlaps(addr, len, 0xE2200000U, 0xE2300000U)) return 1;
+    if (mmio_window_overlaps(addr, len, 0xE4800000U, 0xE4900000U)) return 1;
+    if (mmio_window_overlaps(addr, len, 0xE4900000U, 0xE4A00000U)) return 1;
+    if (mmio_window_overlaps(addr, len, 0xE8000000U, 0xE9000000U)) return 1;
+    return 0;
+}
+
 /* Dev-only MMIO poke: write 4..64 bytes (word multiples) into the
- * peripheral window 0xE0000000..0xEFFFFFFF. Needed to bring up timer/ICU/
- * LCD hardware during OS development (MEM_WRITE deliberately refuses
- * MMIO). Payload CRC is verified before any register is touched, and
- * the write is idempotency-cached like other destructive commands. */
+ * peripheral window 0xE0000000..0xEFFFFFFF (excluding SCU/EBU/DWC2/PHY).
+ * Requires OFLS4_FLAG_CONFIRM. Payload CRC is verified before any register
+ * is touched, and the write is idempotency-cached like other destructive
+ * commands. */
 static void handle_mmio_write(ofls4_req_t *req) {
     uint32_t addr = req->addr;
     uint32_t len = req->arg1;
     if (len == 0U || len > 64U || (len & 3U) != 0U || (addr & 3U) != 0U) {
-        if (len <= 4096U) {
-            (void)drain_discard(len + 4U);
-        } else {
-            usb_flush_rx();
-        }
+        resync_payload(len, 1U, 4U);
         send_resp(req, OFLS4_ERR_ARG, 0U, 0U, addr, 0U);
         return;
     }
@@ -1533,7 +1697,9 @@ static void handle_mmio_write(ofls4_req_t *req) {
         send_resp(req, OFLS4_ERR_USB, 0U, 0U, addr, 0U);
         return;
     }
-    if (addr < 0xE0000000U || addr >= 0xF0000000U || len > (0xF0000000U - addr)) {
+    if ((req->flags & OFLS4_FLAG_CONFIRM) == 0U ||
+        addr < 0xE0000000U || addr >= 0xF0000000U || len > (0xF0000000U - addr) ||
+        mmio_write_protected(addr, len)) {
         send_resp(req, OFLS4_ERR_ARG, 0U, 0U, addr, calc);
         return;
     }
@@ -1556,6 +1722,33 @@ static void handle_mmio_write(ofls4_req_t *req) {
     }
     send_resp(req, OFLS4_OK, OFLS4_RESP_DONE, len, addr + len, calc);
     idem_store(req, calc, OFLS4_OK, OFLS4_RESP_DONE, len, addr + len, calc, 0U, 0U, NULL);
+}
+
+/* DEV TEMPORARY: ICU per-source hit counter probe (see icu_probe.c).
+ * addr = subop (ICU_PROBE_START/STOP/RESET); progress = counters address.
+ * No payload. Counters are read by the host via MEM_READ. Remove with
+ * icu_probe.{c,h} + icu_probe_asm.S once the timer source is identified. */
+static void handle_icu_probe(ofls4_req_t *req) {
+    if ((req->flags & OFLS4_FLAG_CONFIRM) == 0U) {
+        send_resp(req, OFLS4_ERR_ARG, 0U, 0U, req->addr, 0U);
+        return;
+    }
+    uint32_t r = 0U;
+    switch (req->addr) {
+    case ICU_PROBE_START:
+        r = icu_probe_start();
+        break;
+    case ICU_PROBE_STOP:
+        icu_probe_stop();
+        break;
+    case ICU_PROBE_RESET:
+        icu_probe_reset();
+        break;
+    default:
+        send_resp(req, OFLS4_ERR_ARG, 0U, 0U, req->addr, 0U);
+        return;
+    }
+    send_resp(req, OFLS4_OK, OFLS4_RESP_DONE, 128U, r, 0U);
 }
 
 static void handle_flash_id(ofls4_req_t *req) {
@@ -1606,6 +1799,7 @@ void ofls4_handle(ofls4_req_t *req) {
         case OFLS4_CMD_MEM_READ:       handle_mem_read(req); break;
         case OFLS4_CMD_MEM_WRITE:      handle_mem_write(req); break;
         case OFLS4_CMD_MMIO_WRITE:     handle_mmio_write(req); break;
+        case OFLS4_CMD_ICU_PROBE:      handle_icu_probe(req); break;
         case OFLS4_CMD_VERIFY_PAGES:   handle_verify_pages(req); break;
         case OFLS4_CMD_GET_STATS:      handle_get_stats(req); break;
         case OFLS4_CMD_OTP_READ:       handle_otp_read(req); break;
