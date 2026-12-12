@@ -18,7 +18,7 @@ make clean
 ```
 
 - Toolchain flags: `-mcpu=arm1176jzf-s -marm -march=armv6zk -mfloat-abi=soft`, freestanding, no libc, no Thumb-2.
-- Forbidden: `CP15 c12` (VBAR) in these images — they keep the agent's ITCM high vectors at `0xFFFF0000` (`SCTLR.V=1`). Note the architecture/HW status: on ARM1176JZF-S VBAR **exists** and fetch via `CP15 c12,c0,0` was proven on real PMB8815 hardware in `open_os` (2026-12-11, `VBAR_PROBE=2`; `AGENTS.md` §1/§8.8), so the ban is a per-image choice, not a missing feature. Also forbidden: `MOVW/MOVT`, `BFC/BFI/UBFX/SBFX`, `RBIT`, `MLS`, `DMB/DSB/ISB`, `SDIV/UDIV`.
+- Forbidden: `CP15 c12` (VBAR) in these images — they keep the agent's ITCM high vectors at `0xFFFF0000` (`SCTLR.V=1`). Note the architecture/HW status: on ARM1176JZF-S VBAR **exists** and fetch via `CP15 c12,c0,0` was proven on real PMB8815 hardware in `CatFishOS` (ex-`open_os`, 2026-12-11, `VBAR_PROBE=2`; `AGENTS.md` §1/§8.8), so the ban is a per-image choice, not a missing feature. Also forbidden: `MOVW/MOVT`, `BFC/BFI/UBFX/SBFX`, `RBIT`, `MLS`, `DMB/DSB/ISB`, `SDIV/UDIV`.
 - The host-side C arrays in `openIFWD/src/open_psi_*_embedded.c` are generated from `build/*.bin` by `python3 gen_embedded.py` (run it after rebuilding if you change the PSI).
 
 ## Sources & footprint

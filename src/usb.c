@@ -570,7 +570,7 @@ static int usb_phy_init(void) {
     for (volatile uint32_t i = 0U; i < 100000U; i++) {}
 
     wr32(USB_PHY_BASE + 0x10U, 0x00000625U);
-    /* Poll PHY status bit instead of a single sample (verified in open_os dwc2.c:
+    /* Poll PHY status bit instead of a single sample (verified in CatFishOS dwc2.c:
      * an immediate single read after writing +0x10 is marginal and can miss
      * settlement or stay 1 when the ROM already powered the PHY). */
     int rc = -1;
@@ -638,7 +638,7 @@ static void dwc2_program_device(void) {
 static int usb_cold_init(void) {
     /* Best-effort PHY pulse: in Boot ROM handover the PHY is already powered
      * and +0x144 bit 0 may stay 1; never bail out before resetting/reconnecting
-     * DWC2 (verified in open_os dwc2.c). */
+     * DWC2 (verified in CatFishOS dwc2.c). */
     (void)usb_phy_init();
     usb_pmu_afe_phy_power();
 
