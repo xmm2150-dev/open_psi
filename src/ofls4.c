@@ -1252,7 +1252,9 @@ static void handle_write_at(ofls4_req_t *req) {
 static void handle_mem_read(ofls4_req_t *req) {
     uint32_t addr = req->addr;
     uint32_t len = req->arg1;
-    if (len == 0U || len > MEM_READ_MAX) {
+    /* The response reports addr + len as progress, and the loop below forms
+     * addr + i. Reject a wrapping range before touching any MMIO address. */
+    if (len == 0U || len > MEM_READ_MAX || len > (0xFFFFFFFFU - addr)) {
         send_resp(req, OFLS4_ERR_ARG, 0U, 0U, addr, 0U);
         return;
     }

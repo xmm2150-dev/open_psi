@@ -39,8 +39,9 @@ Current images: `open_psi_packed.bin` (512-byte BSR header + payload) and `open_
 1. Initializes clocks, SDRAM, EBU and the DWC2 USB controller (`0xE2200000`).
 2. Sends a 16-byte readiness beacon on Bulk IN (`EP 0x83`): `'RESP'`, status `0`, protocol version `4`, `'PONG'`.
 3. Serves **OFLS v4** commands `0x01..0x1B` (HELLO negotiation, flash ID, sliced erase & jobs, page read/write, raw/spare variants, batched `0x0A..0x0D` up to 64 pages, `RAM_WRITE` `0x0E`, `RAM_EXEC` `0x0F`, streaming `NAND_READ_AT`/`NAND_WRITE_AT`, `VERIFY_PAGES`, sparse writes, `GET_STATS`).
-4. Serves the dump commands merged into OFLS v4: `MEM_READ` (abort-tolerant), `MEM_WRITE` (SDRAM/SYSRAM only, CRC-before-copy), `NAND_READ_AT`, `OTP_READ`. There is no separate RDMP dispatch any more.
+4. Serves the dump commands merged into OFLS v4: `MEM_READ` (abort-tolerant), `MEM_WRITE` (SDRAM/SYSRAM only, CRC-before-copy), `NAND_READ_AT`, `OTP_READ`. There is no separate RDMP dispatch any more. `MEM_READ` rejects zero/overlength requests and any `addr + len` that would wrap 32 bits with `OFLS4_ERR_ARG`, before performing MMIO reads.
 5. `RAM_WRITE` (chunked, <=131072 B/request) copies CRC-verified host data to SDRAM `0x60000000..0x63FFFFFF`; `RAM_EXEC` soft-disconnects USB and branches to the entry address (`0x6000_0000..0x63FF_FFFF` or SYSRAM `0x00080000..0x000BFFFF`).
+6. DEV `ICU_PROBE` (`0x1D`, requires `OFLS4_FLAG_CONFIRM`) keeps the wire sub-ops START/STOP/RESET unchanged. START saves the IRQ high-vector instruction and following literal, ICU priorities 1..127, all four mask words, threshold, global enable and incoming `CPSR.I`. STOP restores that complete context and the saved `CPSR.I`; with no active probe it is a no-op. START first performs this restore when already active, then takes a fresh snapshot of the restored baseline and resets the counters, making repeated START/STOP cycles non-destructive.
 
 Wire details: `openIFWD/Documentation/protocol.txt`; host side: `openIFWD/src/flasher.c` (`flasher_start_stage1`).
 
