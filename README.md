@@ -2,7 +2,7 @@
 
 Target: **Infineon PMB8815 / XMM2150** (Samsung GT-S5222), **ARM1176JZF-S ARMv6KZ** (`MIDR = 0x410FB767`).
 
-> **Дата сверки: 2026-12-11.** Hardware verification status and the "needs a
+> **Cross-checked: 2026-12-11.** Hardware verification status and the "needs a
 > fresh hardware pass" caveat are in the "Current images" paragraph below.
 
 Open-source replacement for both `psi_flash.bin` (OneNAND Block 0) and `psi_ram.bin` (USB Boot ROM upload). It is the **only supported Stage-1** of the suite: `openIFWD` embeds both images and never loads a vendor PSI or a separate SDRAM Stage-2 agent.
@@ -45,7 +45,7 @@ Current images: `open_psi_packed.bin` (512-byte BSR header + payload) and `open_
 
 Wire details: `openIFWD/Documentation/protocol.txt`; host side: `openIFWD/src/flasher.c` (`flasher_start_stage1`).
 
-**`build/*.bin` are not versioned** (`build/` is in this repo's `.gitignore`), but they are required inputs for `gen_embedded.py` (it re-generates `openIFWD/src/open_psi_*_embedded.c`): run `make` (or `make ram`) first, then `python3 gen_embedded.py`. A `--check` mode (compare size/SHA-256/XOR-8 of the embedded arrays against `build/*.bin` without rewriting, target `make check`) is being added by the psi-usb work item; until it lands, verify the arrays manually (`AGENTS.md` §7 п.7).
+**`build/*.bin` are not versioned** (`build/` is in this repo's `.gitignore`), but they are required inputs for `gen_embedded.py` (it re-generates `openIFWD/src/open_psi_*_embedded.c`): run `make` (or `make ram`) first, then `python3 gen_embedded.py`. A `--check` mode (compare size/SHA-256/XOR-8 of the embedded arrays against `build/*.bin` without rewriting, target `make check`) is being added by the psi-usb work item; until it lands, verify the arrays manually (`AGENTS.md` §7 item 7).
 
 ## Layout & Boot Flow
 - **BSR Header (512 B):** `'liHU'` (`+0x04`), flags `0xFFFFD003` (`+0x08`), type `1` (`+0x0C`), payload length (`+0x10`), RSA slots `+0x14..+0x2C` = `0xFFFFFFFF` (unsigned), verbatim `'FAI '` OneNAND boot-Rom table (`+0x50..+0xF8`), `+0x30 = 0x00080000`, `+0x34 = 0xFFF7FFFF`, `+0x38 = 0x00090200`, `+0x3C = 'CJKT'`, `+0x1FC` XOR-32 of the first 127 words.
