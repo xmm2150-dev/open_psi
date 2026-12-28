@@ -5,7 +5,7 @@
  * (Block 0 image), so the flash-resident Stage-1 carries no code path that
  * could modify the NAND. It is linked into the RAM-resident agent (psi_ram).
  *
- * Lock policy (AGENTS.md section 5): onenand_init() deliberately does NOT
+ * Lock policy: onenand_init() deliberately does NOT
  * issue UNLOCK_ALL (0x0027) any more. That command dropped the hardware
  * block lock of every block - including the protected NVRAM/BBM range
  * 978-1023 - on the very first (lazily triggered) NAND command, leaving the
@@ -182,7 +182,7 @@ static int onenand_erase_once(uint32_t block) {
 }
 
 int onenand_erase_block(uint32_t block) {
-    /* NVRAM Protection Directives (AGENTS.md Section 2) */
+    /* NVRAM protection guard */
     if (ONENAND_IS_PROTECTED_BLOCK(block)) {
         return -ERR_NVRAM_PROTECTED;
     }
@@ -219,7 +219,7 @@ int onenand_erase_block(uint32_t block) {
 }
 
 int onenand_write_page_raw(uint32_t block, uint32_t page, const uint8_t *data, const uint8_t *spare) {
-    /* NVRAM Protection Directives (AGENTS.md Section 5) */
+    /* NVRAM protection guard */
     if (ONENAND_IS_PROTECTED_BLOCK(block)) {
         return -ERR_NVRAM_PROTECTED;
     }

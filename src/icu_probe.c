@@ -1,7 +1,7 @@
 /*
  * icu_probe.c - DEV ONLY (temporary): ICU per-source hit counter probe.
  *
- * See icu_probe.h. Stock facts this relies on (docs/icu_0xE0000000.md):
+ * See icu_probe.h. PMB8815 ICU register layout:
  * priorities at 0xE0000050+n*4, source masks set bits at
  * 0xE0000000+(n>>5)*4, threshold +0x470, global enable +0x480 bit0,
  * active source +0x484, active priority +0x488. Vectors are high

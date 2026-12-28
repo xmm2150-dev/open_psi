@@ -6,9 +6,8 @@ Usage:
     gen_embedded.py --check  verify the embedded arrays match build/*.bin
                              (size, SHA-256 and XOR-8) and exit non-zero on drift
 
-The generated arrays are the only open_psi images the host ever uploads, so a
-silent drift between build/*.bin and the embedded copies is a shipping bug:
-AGENTS.md section 7.7 requires them to match after every PSI rebuild.
+The generated arrays are the only open_psi images the host ever uploads, so
+they must be regenerated whenever build/*.bin changes.
 """
 import argparse
 import hashlib

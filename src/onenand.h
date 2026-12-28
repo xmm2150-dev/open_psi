@@ -17,7 +17,7 @@
 #define ONENAND_TOTAL_BLOCKS            1024U /* 128 MB */
 #define ONENAND_OTP_PAGES               64U
 
-/* NVRAM and Metadata Protection Boundaries (AGENTS.md Section 2) */
+/* NVRAM and metadata protection boundaries */
 #define ONENAND_PROTECTED_BLOCK_START   978U
 #define ONENAND_BOOT_FLAG_BLOCK         995U
 #define ONENAND_IS_PROTECTED_BLOCK(b)   (((uint32_t)(b)) >= ONENAND_PROTECTED_BLOCK_START && ((uint32_t)(b)) != ONENAND_BOOT_FLAG_BLOCK)

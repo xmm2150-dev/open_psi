@@ -74,7 +74,7 @@ dis-ram: $(BUILD_DIR)/open_psi_ram.elf
 	$(OBJDUMP) -d $<
 
 # ---------------------------------------------------------------------------
-# `make check` - verification gate (AGENTS.md section 7)
+# `make check` - verification gate
 #
 # 1. ISA discipline: the build must be pure 32-bit ARM for ARMv6KZ. ARMv6T2 /
 #    ARMv7 mnemonics (movw/movt, bfc/bfi, ubfx/sbfx, rbit, mls, dmb/dsb/isb,
@@ -84,7 +84,7 @@ dis-ram: $(BUILD_DIR)/open_psi_ram.elf
 #    (the old flash linker script discarded the attributes and printed
 #    "<UNDEFINED>" for valid ARMv6 code, hiding real violations).
 # 2. Embedded host blobs: openIFWD/src/open_psi_*_embedded.c must be byte-equal
-#    to build/*.bin (AGENTS.md 7.7).
+#    to build/*.bin.
 # ---------------------------------------------------------------------------
 ISA_CHECK := tools/check_isa.sh
 
